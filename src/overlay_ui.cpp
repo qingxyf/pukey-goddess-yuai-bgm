@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -99,35 +100,75 @@ static void LogOverlay(const char* msg) {
 }
 
 // ============================================================================
-// File Picker on Background Thread (non-blocking, OFN_NOCHANGEDIR!)
+// File Picker on Dedicated STA Thread (IFileOpenDialog + GetOpenFileNameW fallback)
 // ============================================================================
 static void OpenAudioFilePickerAsync(int slotIdx) {
     if (g_FileDialogOpen.exchange(true)) {
         return;
     }
 
-    HWND ownerHwnd = g_Hwnd;
-    std::thread([slotIdx, ownerHwnd]() {
-        wchar_t fileBuf[MAX_PATH]{};
-        OPENFILENAMEW ofn{};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = ownerHwnd;
-        ofn.lpstrFilter =
-            L"\u97f3\u9891\u6587\u4ef6 (*.mp3;*.wav;*.ogg;*.flac)\0*.mp3;*.wav;*.ogg;*.flac\0"
-            L"MP3 (*.mp3)\0*.mp3\0"
-            L"WAV (*.wav)\0*.wav\0"
-            L"OGG (*.ogg)\0*.ogg\0"
-            L"FLAC (*.flac)\0*.flac\0"
-            L"\u6240\u6709\u6587\u4ef6 (*.*)\0*.*\0\0";
-        ofn.lpstrFile = fileBuf;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrTitle = L"\u9009\u62e9\u81ea\u5b9a\u4e49 BGM \u97f3\u9891\u6587\u4ef6";
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    std::thread([slotIdx]() {
+        std::wstring chosenPath;
+        HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        bool comInit = SUCCEEDED(hrCom);
 
-        if (GetOpenFileNameW(&ofn) && fileBuf[0] != L'\0') {
-            if (g_Cb.onTrackFileChanged) {
-                g_Cb.onTrackFileChanged(slotIdx, std::wstring(fileBuf));
+        bool dialogShown = false;
+        IFileOpenDialog* dlg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+            DWORD opts = 0;
+            if (SUCCEEDED(dlg->GetOptions(&opts))) {
+                dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
             }
+            const COMDLG_FILTERSPEC filters[] = {
+                { L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma)", L"*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma" },
+                { L"MP3 / WAV / FLAC", L"*.mp3;*.wav;*.flac" },
+                { L"\u6240\u6709\u6587\u4ef6 (*.*)", L"*.*" },
+            };
+            dlg->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+            dlg->SetFileTypeIndex(1);
+            dlg->SetTitle(L"\u9009\u62e9\u672c\u5730\u97f3\u9891\u66ff\u6362 BGM");
+
+            // Pass nullptr owner to avoid cross-thread modal deadlock / hidden window behind UE fullscreen
+            HRESULT hrShow = dlg->Show(nullptr);
+            dialogShown = true;
+            if (SUCCEEDED(hrShow)) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    PWSTR rawPath = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath) {
+                        chosenPath = rawPath;
+                        CoTaskMemFree(rawPath);
+                    }
+                    item->Release();
+                }
+            }
+            dlg->Release();
+        }
+
+        if (!dialogShown) {
+            wchar_t fileBuf[MAX_PATH]{};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = nullptr;
+            ofn.lpstrFilter =
+                L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma)\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma\0"
+                L"\u6240\u6709\u6587\u4ef6 (*.*)\0*.*\0\0";
+            ofn.lpstrFile = fileBuf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrTitle = L"\u9009\u62e9\u672c\u5730\u97f3\u9891\u66ff\u6362 BGM";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+            if (GetOpenFileNameW(&ofn) && fileBuf[0] != L'\0') {
+                chosenPath = fileBuf;
+            }
+        }
+
+        if (!chosenPath.empty() && g_Cb.onTrackFileChanged) {
+            g_Cb.onTrackFileChanged(slotIdx, chosenPath);
+        }
+
+        if (comInit) {
+            CoUninitialize();
         }
         g_FileDialogOpen.store(false);
     }).detach();
@@ -274,7 +315,8 @@ static void LoadBuiltInGameFont(float fontPx) {
     builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
     builder.AddText("\u670b\u53cb\u7684\u9152\u96e8\u7231\u5492\u672f\u56de\u6218\u6b7b\u706d\u56de\u6e38"
-                    "\u9608\u503c\u5f3a\u5ea6\u66f4\u6362\u5de6\u952e\u53f3\u952e\u9009\u62e9\u672c\u5730\u97f3\u9891"
+                    "\u9608\u503c\u5f3a\u5ea6\u66f4\u6362\u9009\u66f2\u4e0a\u4f20\u8fd8\u539f"
+                    "\u5de6\u952e\u53f3\u952e\u9009\u62e9\u672c\u5730\u97f3\u9891"
                     "\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2\uff1a\u300c\u300d\u300a\u300b");
     builder.BuildRanges(&g_GlyphRanges);
 
@@ -474,32 +516,51 @@ static bool DrawSpeakerButton(ImDrawList* dl, const char* id, ImVec2 center, flo
 }
 
 // ============================================================================
-// Render the 3 Custom BGM Rows Inside the Sound Settings Red Box
+// Render the 3 Custom BGM Rows Inside the Sound Settings Panel
 // ============================================================================
-static void RenderSoundSettingsRows(float fbW, float fbH) {
-    // Compute 16:9 centered UI frame matching Unreal Engine's default viewport scaling
-    float uiW = fbW;
-    float uiH = fbH;
-    float uiX = 0.0f;
-    float uiY = 0.0f;
-    const float targetAspect = 16.0f / 9.0f;
-    const float curAspect = fbW / std::max(1.0f, fbH);
-    if (curAspect > targetAspect + 0.001f) {
-        uiH = fbH;
-        uiW = fbH * targetAspect;
-        uiX = (fbW - uiW) * 0.5f;
-    } else if (curAspect < targetAspect - 0.001f) {
-        uiW = fbW;
-        uiH = fbW / targetAspect;
-        uiY = (fbH - uiH) * 0.5f;
+static float ComputeTargetFontPx(HWND hwnd, UINT fallbackH) {
+    RECT rc{};
+    float h = static_cast<float>(fallbackH);
+    if (hwnd && GetClientRect(hwnd, &rc) && (rc.bottom - rc.top) > 100) {
+        h = static_cast<float>(rc.bottom - rc.top);
     }
+    // Native row label cap-height is ~0.0203 * H => TTF em size ~0.0295 * H
+    return std::clamp(h * 0.0295f, 18.0f, 52.0f);
+}
 
-    // Exact rectangle matching the red box in the Sound Settings screenshot
-    const float panelX = uiX + uiW * 0.036f;
-    const float panelY = uiY + uiH * 0.592f;
-    const float panelW = uiW * 0.918f;
-    const float panelH = uiH * 0.214f;
-    const float scale = uiH / 1080.0f;
+static bool DrawActionPillButton(ImDrawList* dl, const char* id, ImVec2 pos, ImVec2 size, const char* label, bool accent, float scale) {
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::InvisibleButton(id, size);
+    bool hovered = ImGui::IsItemHovered();
+    bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    ImU32 fillCol = hovered
+        ? IM_COL32(230, 30, 100, 210)
+        : (accent ? IM_COL32(26, 78, 68, 225) : IM_COL32(36, 38, 48, 225));
+    ImU32 borderCol = hovered
+        ? IM_COL32(255, 110, 160, 255)
+        : (accent ? IM_COL32(34, 185, 145, 220) : IM_COL32(100, 104, 120, 190));
+    ImU32 textCol = hovered ? IM_COL32(255, 255, 255, 255) : IM_COL32(238, 240, 246, 255);
+
+    const float rounding = 4.0f * scale;
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), fillCol, rounding);
+    dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), borderCol, rounding, 0, std::max(1.0f, 1.2f * scale));
+
+    ImVec2 tSz = ImGui::CalcTextSize(label);
+    ImVec2 tPos(pos.x + (size.x - tSz.x) * 0.5f, pos.y + (size.y - tSz.y) * 0.5f);
+    dl->AddText(tPos, textCol, label);
+    return clicked;
+}
+
+static void RenderSoundSettingsRows(float drawW, float drawH) {
+    // Align directly to Unreal Engine's Sound Settings panel (measured from full viewport):
+    //   Left edge matches 总音量/背景音乐 (0.079), Right edge matches 音效/语音 (0.921)
+    //   Top starts cleanly below 背景音乐 (0.553), Bottom stays cleanly above 确定 (0.737)
+    const float panelX = drawW * 0.079f;
+    const float panelW = drawW * 0.842f;
+    const float panelY = drawH * 0.574f;
+    const float panelH = drawH * 0.148f;
+    const float scale  = drawH / 1080.0f;
 
     {
         std::lock_guard<std::mutex> lock(g_RectMutex);
@@ -531,16 +592,19 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ModSettings cur = g_Cb.getSettings ? g_Cb.getSettings() : ModSettings{};
 
-        const float rowGap = std::max(6.0f, panelH * 0.065f);
-        const float rowH = (panelH - rowGap * 2.0f) / 3.0f;
-        const float padX = 16.0f * scale;
-        const float fontH = ImGui::GetTextLineHeight();
+        const float rowGap = std::max(5.0f, panelH * 0.068f);
+        const float rowH   = (panelH - rowGap * 2.0f) / 3.0f;
+        const float padX   = 14.0f * scale;
+        const float fontH  = ImGui::GetTextLineHeight();
 
         // Column widths proportional to panelW
-        const float colNameW   = panelW * 0.345f;
+        const float colNameW   = panelW * 0.360f;
         const float colThreshW = panelW * 0.285f;
-        const float colDbW     = panelW * 0.285f;
+        const float colDbW     = panelW * 0.290f;
         const float colSpkW    = panelW - colNameW - colThreshW - colDbW;
+
+        const float maxPctW = ImGui::CalcTextSize("100%").x;
+        const float maxDbW  = ImGui::CalcTextSize("-24dB").x;
 
         const ImVec2 mousePos = ImGui::GetIO().MousePos;
 
@@ -554,28 +618,41 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
             const bool rowHovered = (mousePos.x >= rMin.x && mousePos.x <= rMax.x &&
                                      mousePos.y >= rMin.y && mousePos.y <= rMax.y);
 
-            // Row pill background matching game's volume rows
-            ImU32 bgCol = tr.enabled ? IM_COL32(10, 10, 14, 222) : IM_COL32(10, 10, 14, 155);
-            dl->AddRectFilled(rMin, rMax, bgCol, 6.0f * scale);
-            ImU32 borderCol = rowHovered ? IM_COL32(230, 30, 100, 255) : IM_COL32(62, 62, 74, 150);
+            // Row pill background matching game's native volume rows
+            ImU32 bgCol = tr.enabled ? IM_COL32(8, 8, 12, 232) : IM_COL32(8, 8, 12, 165);
+            dl->AddRectFilled(rMin, rMax, bgCol, 5.0f * scale);
+            ImU32 borderCol = rowHovered ? IM_COL32(230, 30, 100, 255) : IM_COL32(62, 62, 74, 145);
             float borderThick = rowHovered ? std::max(2.0f, 2.2f * scale) : std::max(1.0f, 1.0f * scale);
-            dl->AddRect(rMin, rMax, borderCol, 6.0f * scale, 0, borderThick);
+            dl->AddRect(rMin, rMax, borderCol, 5.0f * scale, 0, borderThick);
 
-            const float textY = ry + (rowH - fontH) * 0.5f;
+            const float textY   = ry + (rowH - fontH) * 0.5f;
             const ImU32 textCol = tr.enabled ? IM_COL32(248, 248, 252, 255) : IM_COL32(145, 145, 155, 220);
-            const ImU32 labelCol = tr.enabled ? IM_COL32(205, 205, 215, 240) : IM_COL32(125, 125, 135, 200);
+            const ImU32 labelCol = tr.enabled ? IM_COL32(212, 214, 224, 245) : IM_COL32(130, 132, 142, 200);
 
-            // ---- Column 1: Song Name (clickable to replace audio file; right-click resets to built-in) ----
+            // ---- Column 1: Song Name + Visible Local Audio Upload / Reset Buttons ----
             {
-                const float btnX = rx + padX * 0.6f;
-                const float btnY = ry + 4.0f * scale;
-                const float btnW = colNameW - padX * 1.1f;
-                const float btnH = rowH - 8.0f * scale;
+                const bool hasCustom = !tr.customFilePath.empty();
+                const char* pickLabel  = "\u9009\u66f2"; // 选曲
+                const char* resetLabel = "\u8fd8\u539f"; // 还原
 
-                char btnId[32]{};
-                std::snprintf(btnId, sizeof(btnId), "##SongPick_%d", i);
-                ImGui::SetCursorScreenPos(ImVec2(btnX, btnY));
-                ImGui::InvisibleButton(btnId, ImVec2(btnW, btnH));
+                const float btnH = std::max(fontH + 4.0f * scale, rowH * 0.72f);
+                const float btnY = ry + (rowH - btnH) * 0.5f;
+                const float pickW  = ImGui::CalcTextSize(pickLabel).x + 18.0f * scale;
+                const float resetW = hasCustom ? (ImGui::CalcTextSize(resetLabel).x + 14.0f * scale) : 0.0f;
+                const float gapBtn = 6.0f * scale;
+
+                float rightEdge = rx + colNameW - padX * 0.8f;
+                float resetX = rightEdge - resetW;
+                float pickX  = hasCustom ? (resetX - gapBtn - pickW) : (rightEdge - pickW);
+
+                // Clickable song name region (also opens file picker; right-click resets)
+                const float nameX = rx + padX * 0.85f;
+                const float nameW = std::max(36.0f, pickX - gapBtn - nameX);
+
+                char nameId[32]{};
+                std::snprintf(nameId, sizeof(nameId), "##SongName_%d", i);
+                ImGui::SetCursorScreenPos(ImVec2(nameX, ry + 2.0f * scale));
+                ImGui::InvisibleButton(nameId, ImVec2(nameW, rowH - 4.0f * scale));
                 bool nameHovered = ImGui::IsItemHovered();
                 if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
                     OpenAudioFilePickerAsync(i);
@@ -585,61 +662,74 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
                     }
                 }
 
-                if (nameHovered) {
-                    dl->AddRectFilled(
-                        ImVec2(btnX, btnY),
-                        ImVec2(btnX + btnW, btnY + btnH),
-                        IM_COL32(230, 30, 100, 42),
-                        4.0f * scale
-                    );
-                }
-
-                // Clip song title nicely so long filenames never overflow
                 std::string dispUtf8 = WideToUtf8(GetDisplayNameForTrack(tr));
-                const float tagReserve = nameHovered ? (54.0f * scale) : (8.0f * scale);
-                dl->PushClipRect(ImVec2(btnX + 6.0f * scale, ry), ImVec2(btnX + btnW - tagReserve, ry + rowH), true);
-                dl->AddText(ImVec2(btnX + 8.0f * scale, textY), nameHovered ? IM_COL32(255, 255, 255, 255) : textCol, dispUtf8.c_str());
+                dl->PushClipRect(ImVec2(nameX, ry), ImVec2(nameX + nameW, ry + rowH), true);
+                dl->AddText(ImVec2(nameX, textY), nameHovered ? IM_COL32(255, 165, 195, 255) : textCol, dispUtf8.c_str());
                 dl->PopClipRect();
 
                 if (nameHovered) {
-                    const char* hint = "\u66f4\u6362"; // 更换
-                    ImVec2 hSz = ImGui::CalcTextSize(hint);
-                    dl->AddText(ImVec2(btnX + btnW - hSz.x - 8.0f * scale, textY), IM_COL32(255, 110, 160, 255), hint);
-
                     ImGui::BeginTooltip();
-                    ImGui::TextUnformatted("\u5de6\u952e\uff1a\u9009\u62e9\u672c\u5730\u97f3\u9891 (mp3 / wav / ogg / flac)");
+                    ImGui::TextUnformatted(dispUtf8.c_str());
+                    ImGui::TextUnformatted("\u5de6\u952e\uff1a\u9009\u62e9\u672c\u5730\u97f3\u9891 (mp3 / wav / flac / m4a / ogg)");
                     ImGui::TextUnformatted("\u53f3\u952e\uff1a\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2");
                     ImGui::EndTooltip();
+                }
+
+                // Always-visible "选曲" button
+                char pickId[32]{};
+                std::snprintf(pickId, sizeof(pickId), "##PickBtn_%d", i);
+                if (DrawActionPillButton(dl, pickId, ImVec2(pickX, btnY), ImVec2(pickW, btnH), pickLabel, true, scale)) {
+                    OpenAudioFilePickerAsync(i);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted("\u4ece\u7535\u8111\u9009\u62e9\u672c\u5730\u97f3\u9891\u66ff\u6362 (mp3 / wav / flac / m4a / ogg)");
+                    ImGui::EndTooltip();
+                }
+
+                // Compact "还原" button when custom audio file is active
+                if (hasCustom) {
+                    char resetId[32]{};
+                    std::snprintf(resetId, sizeof(resetId), "##ResetBtn_%d", i);
+                    if (DrawActionPillButton(dl, resetId, ImVec2(resetX, btnY), ImVec2(resetW, btnH), resetLabel, false, scale)) {
+                        if (g_Cb.onTrackFileChanged) {
+                            g_Cb.onTrackFileChanged(i, L"");
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::BeginTooltip();
+                        ImGui::TextUnformatted("\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2");
+                        ImGui::EndTooltip();
+                    }
                 }
             }
 
             // Subtle vertical divider
             dl->AddLine(
-                ImVec2(rx + colNameW, ry + rowH * 0.22f),
-                ImVec2(rx + colNameW, ry + rowH * 0.78f),
+                ImVec2(rx + colNameW, ry + rowH * 0.20f),
+                ImVec2(rx + colNameW, ry + rowH * 0.80f),
                 IM_COL32(90, 92, 104, 120),
                 1.0f
             );
 
             // ---- Column 2: Threshold Percent (5% .. 100%) ----
             {
-                const float cx = rx + colNameW + padX * 0.6f;
+                const float cx = rx + colNameW + padX * 0.75f;
                 const char* lbl = "\u9608\u503c"; // 阈值
                 dl->AddText(ImVec2(cx, textY), labelCol, lbl);
-                float lblW = ImGui::CalcTextSize(lbl).x;
+                const float lblW = ImGui::CalcTextSize(lbl).x;
 
                 char valBuf[32]{};
                 std::snprintf(valBuf, sizeof(valBuf), "%d%%", tr.thresholdPercent);
-                float valX = cx + lblW + 10.0f * scale;
-                float valSlotW = 54.0f * scale;
+                const float valX = cx + lblW + 8.0f * scale;
                 dl->AddText(ImVec2(valX, textY), textCol, valBuf);
 
-                float arrowSz = std::max(14.0f, rowH * 0.42f);
-                float leftArrowX = valX + valSlotW + arrowSz * 0.6f;
-                float rightArrowX = rx + colNameW + colThreshW - padX * 0.7f - arrowSz * 0.5f;
-                float sliderX = leftArrowX + arrowSz * 0.9f;
-                float sliderW = std::max(40.0f, rightArrowX - arrowSz * 0.9f - sliderX);
-                float midY = ry + rowH * 0.5f;
+                const float arrowSz    = std::max(12.0f, rowH * 0.44f);
+                const float leftArrowX = valX + maxPctW + 10.0f * scale + arrowSz * 0.5f;
+                const float rightArrowX = rx + colNameW + colThreshW - padX * 0.75f - arrowSz * 0.5f;
+                const float sliderX    = leftArrowX + arrowSz * 0.85f;
+                const float sliderW    = std::max(36.0f, rightArrowX - arrowSz * 0.85f - sliderX);
+                const float midY       = ry + rowH * 0.5f;
 
                 char idL[32]{}, idR[32]{}, idS[32]{};
                 std::snprintf(idL, sizeof(idL), "##ThL_%d", i);
@@ -656,7 +746,7 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
 
                 float norm = static_cast<float>(tr.thresholdPercent - 5) / 95.0f;
                 bool slActive = false;
-                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.18f), sliderW, rowH * 0.64f, norm, slActive)) {
+                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.16f), sliderW, rowH * 0.68f, norm, slActive)) {
                     newTh = std::clamp(static_cast<int>(std::lround(5.0f + norm * 95.0f)), 5, 100);
                     changed = (newTh != tr.thresholdPercent);
                 }
@@ -676,32 +766,31 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
             {
                 const float colStart = rx + colNameW + colThreshW;
                 dl->AddLine(
-                    ImVec2(colStart, ry + rowH * 0.22f),
-                    ImVec2(colStart, ry + rowH * 0.78f),
+                    ImVec2(colStart, ry + rowH * 0.20f),
+                    ImVec2(colStart, ry + rowH * 0.80f),
                     IM_COL32(90, 92, 104, 120),
                     1.0f
                 );
 
-                const float cx = colStart + padX * 0.6f;
+                const float cx = colStart + padX * 0.75f;
                 const char* lbl = "\u5f3a\u5ea6"; // 强度
                 dl->AddText(ImVec2(cx, textY), labelCol, lbl);
-                float lblW = ImGui::CalcTextSize(lbl).x;
+                const float lblW = ImGui::CalcTextSize(lbl).x;
 
                 int dbInt = static_cast<int>(std::lround(tr.volumeDb));
                 char valBuf[32]{};
                 std::snprintf(valBuf, sizeof(valBuf), "%+ddB", dbInt);
                 if (dbInt == 0) std::snprintf(valBuf, sizeof(valBuf), "0dB");
 
-                float valX = cx + lblW + 10.0f * scale;
-                float valSlotW = 58.0f * scale;
+                const float valX = cx + lblW + 8.0f * scale;
                 dl->AddText(ImVec2(valX, textY), textCol, valBuf);
 
-                float arrowSz = std::max(14.0f, rowH * 0.42f);
-                float leftArrowX = valX + valSlotW + arrowSz * 0.6f;
-                float rightArrowX = colStart + colDbW - padX * 0.7f - arrowSz * 0.5f;
-                float sliderX = leftArrowX + arrowSz * 0.9f;
-                float sliderW = std::max(40.0f, rightArrowX - arrowSz * 0.9f - sliderX);
-                float midY = ry + rowH * 0.5f;
+                const float arrowSz    = std::max(12.0f, rowH * 0.44f);
+                const float leftArrowX = valX + maxDbW + 10.0f * scale + arrowSz * 0.5f;
+                const float rightArrowX = colStart + colDbW - padX * 0.75f - arrowSz * 0.5f;
+                const float sliderX    = leftArrowX + arrowSz * 0.85f;
+                const float sliderW    = std::max(36.0f, rightArrowX - arrowSz * 0.85f - sliderX);
+                const float midY       = ry + rowH * 0.5f;
 
                 char idL[32]{}, idR[32]{}, idS[32]{};
                 std::snprintf(idL, sizeof(idL), "##DbL_%d", i);
@@ -718,7 +807,7 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
 
                 float norm = (tr.volumeDb + 24.0f) / 30.0f;
                 bool slActive = false;
-                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.18f), sliderW, rowH * 0.64f, norm, slActive)) {
+                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.16f), sliderW, rowH * 0.68f, norm, slActive)) {
                     newDb = std::clamp(std::round(-24.0f + norm * 30.0f), -24.0f, 6.0f);
                     changed = (std::fabs(newDb - tr.volumeDb) > 0.01f);
                 }
@@ -736,10 +825,10 @@ static void RenderSoundSettingsRows(float fbW, float fbH) {
 
             // ---- Column 4: Speaker Toggle Icon ----
             {
-                const float colStart = rx + colNameW + colThreshW + colDbW;
+                const float colStart   = rx + colNameW + colThreshW + colDbW;
                 const float spkCenterX = colStart + colSpkW * 0.5f;
                 const float spkCenterY = ry + rowH * 0.5f;
-                const float spkBox = std::min(rowH * 0.80f, colSpkW * 0.72f);
+                const float spkBox     = std::min(rowH * 0.84f, colSpkW * 0.74f);
 
                 char idSpk[32]{};
                 std::snprintf(idSpk, sizeof(idSpk), "##Spk_%d", i);
@@ -872,7 +961,7 @@ static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
         io.IniFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
-        float fontPx = std::clamp(static_cast<float>(sd.BufferDesc.Height) * 0.022f, 16.0f, 36.0f);
+        float fontPx = ComputeTargetFontPx(g_Hwnd, sd.BufferDesc.Height);
         LoadBuiltInGameFont(fontPx);
 
         ImGui_ImplWin32_Init(g_Hwnd);
@@ -917,7 +1006,7 @@ static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
         io.IniFilename = nullptr;
         io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
-        float fontPx = std::clamp(static_cast<float>(sd.BufferDesc.Height) * 0.022f, 16.0f, 36.0f);
+        float fontPx = ComputeTargetFontPx(g_Hwnd, sd.BufferDesc.Height);
         LoadBuiltInGameFont(fontPx);
 
         ImGui_ImplWin32_Init(g_Hwnd);

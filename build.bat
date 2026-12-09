@@ -73,8 +73,8 @@ cl /nologo /O2 /DNDEBUG /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /utf-8 ^
     build\imgui_impl_win32.obj build\imgui_impl_dx11.obj build\imgui_impl_dx12.obj ^
     build\bgm_resource.res ^
     /LD /Fe:build\yuai.asi /Fo:build\ ^
-    /link ole32.lib user32.lib advapi32.lib gdi32.lib comdlg32.lib d3d11.lib d3d12.lib dxgi.lib
+    /link ole32.lib user32.lib advapi32.lib gdi32.lib comdlg32.lib d3d11.lib d3d12.lib dxgi.lib mfplat.lib mfreadwrite.lib mfuuid.lib
 if errorlevel 1 exit /b 1
 
-echo === BUILD SUCCESS: build\version.dll + build\yuai.asi (v2.0.2) ===
+echo === BUILD SUCCESS: build\version.dll + build\yuai.asi (v2.1.0) ===
 endlocal

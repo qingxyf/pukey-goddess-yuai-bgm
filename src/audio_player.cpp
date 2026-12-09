@@ -6,14 +6,21 @@
 
 #include "audio_player.h"
 
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 struct TrackRuntime {
     ma_decoder decoder{};
     ma_sound sound{};
+    std::vector<uint8_t> decodedWavBuf; // Holds PCM WAV buffer when decoded via Media Foundation fallback
     bool decoderInit = false;
     bool soundInit = false;
     bool isPlaying = false;
@@ -31,12 +38,117 @@ struct TrackRuntime {
             ma_decoder_uninit(&decoder);
             decoderInit = false;
         }
+        decodedWavBuf.clear();
+        decodedWavBuf.shrink_to_fit();
         isPlaying = false;
         wasPaused = false;
         startFrame = 0;
         currentGain = 0.0f;
     }
 };
+
+// Decodes Windows-supported formats (.m4a, .aac, .wma, .ogg, etc.) to an in-memory PCM WAV buffer via Media Foundation
+static bool DecodeAudioViaMediaFoundationToWav(const std::wstring& path, std::vector<uint8_t>& outWav) {
+    outWav.clear();
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool comInit = SUCCEEDED(hrCom);
+
+    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (FAILED(hrMf)) {
+        if (comInit) CoUninitialize();
+        return false;
+    }
+
+    bool ok = false;
+    IMFSourceReader* reader = nullptr;
+    if (SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader)) && reader) {
+        IMFMediaType* partial = nullptr;
+        if (SUCCEEDED(MFCreateMediaType(&partial)) && partial) {
+            partial->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            partial->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, partial))) {
+                IMFMediaType* outType = nullptr;
+                if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), &outType)) && outType) {
+                    UINT32 numCh = 0, sampleRate = 0, bitsPerSample = 0;
+                    outType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &numCh);
+                    outType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sampleRate);
+                    outType->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bitsPerSample);
+                    outType->Release();
+
+                    if (numCh >= 1 && numCh <= 8 && sampleRate >= 8000 && sampleRate <= 192000 && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32)) {
+                        std::vector<uint8_t> pcm;
+                        pcm.reserve(4 * 1024 * 1024);
+                        constexpr size_t kMaxPcmBytes = 256ULL * 1024 * 1024; // cap at 256 MB
+
+                        for (;;) {
+                            DWORD flags = 0;
+                            IMFSample* sample = nullptr;
+                            HRESULT hrRead = reader->ReadSample(
+                                static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                0, nullptr, &flags, nullptr, &sample
+                            );
+                            if (FAILED(hrRead) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                                if (sample) sample->Release();
+                                break;
+                            }
+                            if (sample) {
+                                IMFMediaBuffer* buf = nullptr;
+                                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                                    BYTE* ptr = nullptr;
+                                    DWORD curLen = 0;
+                                    if (SUCCEEDED(buf->Lock(&ptr, nullptr, &curLen)) && ptr && curLen > 0) {
+                                        if (pcm.size() + curLen <= kMaxPcmBytes) {
+                                            pcm.insert(pcm.end(), ptr, ptr + curLen);
+                                        }
+                                        buf->Unlock();
+                                    }
+                                    buf->Release();
+                                }
+                                sample->Release();
+                            }
+                            if (pcm.size() >= kMaxPcmBytes) break;
+                        }
+
+                        if (!pcm.empty()) {
+                            // Build standard 44-byte RIFF WAVE header
+                            const uint32_t dataBytes = static_cast<uint32_t>(pcm.size());
+                            const uint32_t riffSize = 36u + dataBytes;
+                            const uint16_t audioFmt = 1; // PCM
+                            const uint16_t ch16 = static_cast<uint16_t>(numCh);
+                            const uint16_t bps16 = static_cast<uint16_t>(bitsPerSample);
+                            const uint16_t blockAlign = static_cast<uint16_t>(ch16 * (bps16 / 8));
+                            const uint32_t byteRate = sampleRate * blockAlign;
+
+                            outWav.resize(44u + pcm.size());
+                            auto w16 = [&](size_t off, uint16_t v) { std::memcpy(outWav.data() + off, &v, 2); };
+                            auto w32 = [&](size_t off, uint32_t v) { std::memcpy(outWav.data() + off, &v, 4); };
+                            std::memcpy(outWav.data() + 0, "RIFF", 4);
+                            w32(4, riffSize);
+                            std::memcpy(outWav.data() + 8, "WAVEfmt ", 8);
+                            w32(16, 16u);
+                            w16(20, audioFmt);
+                            w16(22, ch16);
+                            w32(24, sampleRate);
+                            w32(28, byteRate);
+                            w16(32, blockAlign);
+                            w16(34, bps16);
+                            std::memcpy(outWav.data() + 36, "data", 4);
+                            w32(40, dataBytes);
+                            std::memcpy(outWav.data() + 44, pcm.data(), pcm.size());
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            partial->Release();
+        }
+        reader->Release();
+    }
+
+    MFShutdown();
+    if (comInit) CoUninitialize();
+    return ok;
+}
 
 struct MultiTrackBgmPlayer::Impl {
     ma_engine engine{};
@@ -107,6 +219,15 @@ static bool InitSlotInternal(ma_engine* engine, HMODULE selfMod, TrackRuntime& s
     ma_result res = MA_ERROR;
     if (!customFilePath.empty() && GetFileAttributesW(customFilePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         res = ma_decoder_init_file_w(customFilePath.c_str(), &decCfg, &slot.decoder);
+        if (res != MA_SUCCESS) {
+            // Fallback: decode M4A / AAC / WMA / OGG via Windows Media Foundation
+            if (DecodeAudioViaMediaFoundationToWav(customFilePath, slot.decodedWavBuf) && !slot.decodedWavBuf.empty()) {
+                res = ma_decoder_init_memory(slot.decodedWavBuf.data(), slot.decodedWavBuf.size(), &decCfg, &slot.decoder);
+                if (res != MA_SUCCESS) {
+                    slot.decodedWavBuf.clear();
+                }
+            }
+        }
     }
 
     if (res != MA_SUCCESS && selfMod != nullptr) {
