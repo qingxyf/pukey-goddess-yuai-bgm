@@ -1,39 +1,31 @@
-《酒鬼女神的酒诡》yuai 低耐受度自定义 BGM Mod（多 Mod 兼容版）
-===================================================================
+《酒鬼女神的酒诡》yuai 三段式自定义 BGM Mod v2.0（含声音设置内置 UI）
+=======================================================================
 
 【文件组成】
-- yuai.asi    ：Mod 本体（已内嵌 -5 dB 自定义 BGM，无外部音频依赖）
-- version.dll ：轻量级通用 ASI 加载器（支持同时加载同目录及 plugins\ 下所有 *.asi）
+- yuai.asi    ：Mod 本体（已内嵌三首 -5 dB 音频 + 游戏内声音设置 UI）
+- version.dll ：轻量级通用 ASI 加载器（支持多 *.asi 共存 + version_chain.dll 链式加载）
 
-【功能说明】
-- 玩家剩余耐受度处于 1% < X < 30%（快喝吐但尚未爆表）时：
-  平滑关闭原游戏 BGM，渐入循环播放内置 BGM（已降 5 dB）。
-- 恢复到 >= 30%、掉到 <= 1%、喝吐死亡、进入探索模式、退回主菜单或退出游戏时：
-  自定义 BGM 平滑渐出停止，原游戏 BGM 恢复。
-- 暂停游戏时同步暂停/恢复音乐。
+【默认三档音乐（均自动跳过开头空白，默认 -5 dB）】
+1. 满血（<= 100%）：朋友的酒 DJ
+2. 半血（<= 50%） ：AIZO
+3. 残血（<= 30%） ：雨爱
+（注：剩余耐受度 <= 1%、喝吐死亡、进入探索模式、退回主菜单或退出游戏时自动渐出停止并恢复原游戏 BGM）
+
+【游戏内设置方法】
+启动游戏进入「设置 -> 声音设置」，下方空白区域将自动显示三行自定义 BGM 设置（使用游戏内置字体）：
+- 点击【歌曲名】：弹出文件选择框，可替换为电脑中任意 mp3 / wav / ogg / flac（右键歌曲名恢复内置默认歌曲）
+- 【阈值】：调节触发百分比（5% ~ 100%）
+- 【强度】：调节歌曲音量强度（-24 dB ~ +6 dB，默认 -5 dB）
+- 【小喇叭图标】：点击切换开启 / 斜线静音（静音后该档自动播放原游戏 BGM）
+- 点击游戏原生【默认】按钮可一键重置三行设置。
 
 【安装方法】
 1. Steam 库右键《酒鬼女神的酒诡》-> 管理 -> 浏览本地文件。
 2. 进入目录：PUKEY_GODDESS_SHOT_TRICK\Binaries\Win64\
-   （该目录下可以看到 PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe）
-3. 根据是否装过其他 Mod 选择对应方式：
-   - 【没装过其他 Mod】：把 version.dll 和 yuai.asi 一起放进 Binaries\Win64\ 即可。
-   - 【已装过 Ultimate ASI Loader 等通用加载器】：只需要把 yuai.asi 放进 Binaries\Win64\ 或 plugins\ 即可，不用覆盖原有加载器。
-   - 【已装过另一个占用了 version.dll 的 Mod】：把原来的 version.dll 改名为 version_chain.dll，再放进本压缩包的 version.dll 和 yuai.asi，两者即可同时生效。
-4. 正常从 Steam 启动游戏即可生效。
+3. 选择对应方式放入文件：
+   - 没装过其他 Mod：放入 version.dll + yuai.asi。
+   - 已装过 Ultimate ASI Loader：只需放入 yuai.asi。
+   - 已装过其他 version.dll Mod：把原来的改名为 version_chain.dll，再放入本包的 version.dll 和 yuai.asi。
 
 【卸载方法（对游戏本体零影响）】
-- 游戏本体原本不包含这两个文件，也不会修改任何游戏原文件或存档。
-- 只想禁用本 Mod：删掉 yuai.asi 即可。
-- 彻底卸载：删掉 Binaries\Win64\ 下的 yuai.asi 和 version.dll 即可，游戏会自动还原调用 Windows 系统自带的 version.dll。
-
-【可选自定义（想换歌或微调参数时）】
-在 Binaries\Win64\ 新建 yuai.ini（不建则自动使用内置音乐与默认参数）：
-[General]
-MusicFile=你的音乐.mp3
-VolumeDb=-5.0
-FadeInSeconds=1.5
-FadeOutSeconds=1.5
-[Threshold]
-MinRemainingPercent=0.01
-MaxRemainingPercent=0.30
+直接删除 Binaries\Win64\ 下的 yuai.asi 和 version.dll（以及可选的 yuai.ini）即可。

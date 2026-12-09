@@ -1,0 +1,1108 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <windowsx.h>
+#include <commdlg.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "MinHook.h"
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_dx12.h"
+
+#include "overlay_ui.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace {
+
+enum class GfxApi {
+    None,
+    D3D11,
+    D3D12
+};
+
+struct D3D12FrameCtx {
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12Resource* backBuffer = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle{};
+    UINT64 fenceValue = 0;
+};
+
+static OverlayCallbacks g_Cb;
+static std::atomic<bool> g_Initialized{ false };
+static std::atomic<bool> g_ShuttingDown{ false };
+static std::atomic<bool> g_VisibleNow{ false };
+static std::atomic<bool> g_FileDialogOpen{ false };
+static std::atomic<bool> g_AnySliderActive{ false };
+
+// Current panel bounds in client pixels (updated every frame in Present)
+static std::mutex g_RectMutex;
+static float g_PanelX = 0.0f, g_PanelY = 0.0f, g_PanelW = 0.0f, g_PanelH = 0.0f;
+
+// Window & WndProc
+static HWND g_Hwnd = nullptr;
+static WNDPROC g_OrigWndProc = nullptr;
+
+// Graphics state
+static GfxApi g_Api = GfxApi::None;
+static bool g_ImGuiReady = false;
+static std::vector<uint8_t> g_FontData;
+static ImFont* g_FontMain = nullptr;
+static float g_LastFontPx = 0.0f;
+static std::atomic<bool> g_FontTried{ false };
+
+// DX11 objects
+static ID3D11Device* g_D3D11Device = nullptr;
+static ID3D11DeviceContext* g_D3D11Ctx = nullptr;
+static ID3D11RenderTargetView* g_D3D11Rtv = nullptr;
+
+// DX12 objects
+static ID3D12Device* g_D3D12Device = nullptr;
+static std::atomic<ID3D12Device*> g_SwapChainDevice12{ nullptr };
+static std::atomic<ID3D12CommandQueue*> g_D3D12Queue{ nullptr };
+static ID3D12DescriptorHeap* g_D3D12RtvHeap = nullptr;
+static ID3D12DescriptorHeap* g_D3D12SrvHeap = nullptr;
+static ID3D12GraphicsCommandList* g_D3D12CmdList = nullptr;
+static ID3D12Fence* g_D3D12Fence = nullptr;
+static HANDLE g_D3D12FenceEvent = nullptr;
+static UINT64 g_D3D12NextFenceVal = 1;
+static std::vector<D3D12FrameCtx> g_D3D12Frames;
+
+// Hook function types & trampolines
+using FnPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using FnResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using FnExecuteCommandLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+
+static FnPresent g_OrigPresent = nullptr;
+static FnResizeBuffers g_OrigResizeBuffers = nullptr;
+static FnExecuteCommandLists g_OrigExecuteCommandLists = nullptr;
+
+static void LogOverlay(const char* msg) {
+    if (g_Cb.logInfo) {
+        g_Cb.logInfo(msg);
+    }
+}
+
+// ============================================================================
+// File Picker on Background Thread (non-blocking, OFN_NOCHANGEDIR!)
+// ============================================================================
+static void OpenAudioFilePickerAsync(int slotIdx) {
+    if (g_FileDialogOpen.exchange(true)) {
+        return;
+    }
+
+    HWND ownerHwnd = g_Hwnd;
+    std::thread([slotIdx, ownerHwnd]() {
+        wchar_t fileBuf[MAX_PATH]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = ownerHwnd;
+        ofn.lpstrFilter =
+            L"\u97f3\u9891\u6587\u4ef6 (*.mp3;*.wav;*.ogg;*.flac)\0*.mp3;*.wav;*.ogg;*.flac\0"
+            L"MP3 (*.mp3)\0*.mp3\0"
+            L"WAV (*.wav)\0*.wav\0"
+            L"OGG (*.ogg)\0*.ogg\0"
+            L"FLAC (*.flac)\0*.flac\0"
+            L"\u6240\u6709\u6587\u4ef6 (*.*)\0*.*\0\0";
+        ofn.lpstrFile = fileBuf;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrTitle = L"\u9009\u62e9\u81ea\u5b9a\u4e49 BGM \u97f3\u9891\u6587\u4ef6";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+
+        if (GetOpenFileNameW(&ofn) && fileBuf[0] != L'\0') {
+            if (g_Cb.onTrackFileChanged) {
+                g_Cb.onTrackFileChanged(slotIdx, std::wstring(fileBuf));
+            }
+        }
+        g_FileDialogOpen.store(false);
+    }).detach();
+}
+
+// ============================================================================
+// WndProc Hook (captures input ONLY inside our 3-row Sound Settings panel)
+// ============================================================================
+static bool IsPointInPanel(float x, float y) {
+    std::lock_guard<std::mutex> lock(g_RectMutex);
+    const float pad = 6.0f;
+    return (x >= g_PanelX - pad && x <= g_PanelX + g_PanelW + pad &&
+            y >= g_PanelY - pad && y <= g_PanelY + g_PanelH + pad);
+}
+
+static LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_FileDialogOpen.load()) {
+        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+            return 0;
+        }
+    }
+
+    if (g_ImGuiReady && g_VisibleNow.load()) {
+        // Always forward to ImGui so hover/dragging states stay synchronized
+        ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+
+        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+            float mx = static_cast<float>(GET_X_LPARAM(lParam));
+            float my = static_cast<float>(GET_Y_LPARAM(lParam));
+
+            if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                ScreenToClient(hWnd, &pt);
+                mx = static_cast<float>(pt.x);
+                my = static_cast<float>(pt.y);
+            }
+
+            if (g_AnySliderActive.load() || IsPointInPanel(mx, my)) {
+                // Swallow click/drag/wheel events inside our 3-row box so game UI doesn't double-react
+                if (msg != WM_MOUSEMOVE) {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    return CallWindowProcW(g_OrigWndProc, hWnd, msg, wParam, lParam);
+}
+
+// ============================================================================
+// Built-in Game Font Loader (MiSans-Demibold.ufont from mounted PAK)
+// ============================================================================
+static void LoadBuiltInGameFont(float fontPx) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.Fonts->Clear();
+
+    if (!g_FontTried.exchange(true)) {
+        if (g_Cb.loadBuiltInFont && g_Cb.loadBuiltInFont(g_FontData)) {
+            LogOverlay("Loaded built-in MiSans-Demibold.ufont directly from game PAK!");
+        } else {
+            LogOverlay("PAK font read unavailable; falling back to Windows Microsoft YaHei Bold.");
+        }
+    }
+
+    ImFontConfig cfg{};
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = true;
+
+    const ImWchar* ranges = io.Fonts->GetGlyphRangesChineseFull();
+
+    if (!g_FontData.empty()) {
+        cfg.FontDataOwnedByAtlas = false;
+        g_FontMain = io.Fonts->AddFontFromMemoryTTF(
+            g_FontData.data(),
+            static_cast<int>(g_FontData.size()),
+            fontPx,
+            &cfg,
+            ranges
+        );
+    }
+
+    if (!g_FontMain) {
+        const char* fallbacks[] = {
+            "C:\\Windows\\Fonts\\msyhbd.ttc",
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\simhei.ttf"
+        };
+        for (const char* path : fallbacks) {
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                cfg.FontDataOwnedByAtlas = true;
+                g_FontMain = io.Fonts->AddFontFromFileTTF(path, fontPx, &cfg, ranges);
+                if (g_FontMain) break;
+            }
+        }
+    }
+
+    if (!g_FontMain) {
+        g_FontMain = io.Fonts->AddFontDefault();
+    }
+
+    g_LastFontPx = fontPx;
+}
+
+// ============================================================================
+// Custom Game-Matched Widgets (Stepper Arrows, Teal Slider, Vector Speaker)
+// ============================================================================
+static bool DrawArrowButton(ImDrawList* dl, const char* id, ImVec2 center, float size, bool rightDir, bool hoveredHighlight) {
+    ImVec2 tl(center.x - size * 0.7f, center.y - size * 0.7f);
+    ImGui::SetCursorScreenPos(tl);
+    ImGui::InvisibleButton(id, ImVec2(size * 1.4f, size * 1.4f));
+    bool hovered = ImGui::IsItemHovered();
+    bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    ImU32 col = hovered ? IM_COL32(230, 30, 100, 255)
+                        : (hoveredHighlight ? IM_COL32(255, 255, 255, 255) : IM_COL32(235, 235, 240, 235));
+
+    float halfH = size * 0.44f;
+    float halfW = size * 0.38f;
+    if (rightDir) {
+        dl->AddTriangleFilled(
+            ImVec2(center.x - halfW, center.y - halfH),
+            ImVec2(center.x - halfW, center.y + halfH),
+            ImVec2(center.x + halfW, center.y),
+            col
+        );
+    } else {
+        dl->AddTriangleFilled(
+            ImVec2(center.x + halfW, center.y - halfH),
+            ImVec2(center.x + halfW, center.y + halfH),
+            ImVec2(center.x - halfW, center.y),
+            col
+        );
+    }
+    return clicked;
+}
+
+static bool DrawGameStyleSlider(ImDrawList* dl, const char* id, ImVec2 pos, float width, float height, float& normVal, bool& outActive) {
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::InvisibleButton(id, ImVec2(width, height));
+    bool active = ImGui::IsItemActive();
+    bool hovered = ImGui::IsItemHovered();
+    outActive = active;
+
+    bool changed = false;
+    if (active) {
+        float mouseX = ImGui::GetIO().MousePos.x;
+        float n = std::clamp((mouseX - pos.x) / std::max(1.0f, width), 0.0f, 1.0f);
+        if (std::fabs(n - normVal) > 0.0005f) {
+            normVal = n;
+            changed = true;
+        }
+    }
+
+    float cy = pos.y + height * 0.5f;
+    float trackH = std::max(3.0f, height * 0.16f);
+    float fillW = width * std::clamp(normVal, 0.0f, 1.0f);
+
+    // Track background (subtle grey)
+    dl->AddRectFilled(
+        ImVec2(pos.x, cy - trackH * 0.5f),
+        ImVec2(pos.x + width, cy + trackH * 0.5f),
+        IM_COL32(110, 112, 122, 190),
+        trackH * 0.5f
+    );
+    // Filled track (crisp white, matching screenshot's white bar)
+    if (fillW > 1.0f) {
+        dl->AddRectFilled(
+            ImVec2(pos.x, cy - trackH * 0.5f),
+            ImVec2(pos.x + fillW, cy + trackH * 0.5f),
+            IM_COL32(245, 245, 248, 255),
+            trackH * 0.5f
+        );
+    }
+
+    // Rectangular teal thumb matching game's #16A37F slider handle
+    float thumbW = std::max(7.0f, height * 0.34f);
+    float thumbH = std::max(12.0f, height * 0.62f);
+    float tx = pos.x + fillW;
+    ImU32 thumbCol = (active || hovered) ? IM_COL32(34, 212, 162, 255) : IM_COL32(22, 168, 128, 255);
+    dl->AddRectFilled(
+        ImVec2(tx - thumbW * 0.5f, cy - thumbH * 0.5f),
+        ImVec2(tx + thumbW * 0.5f, cy + thumbH * 0.5f),
+        thumbCol,
+        2.0f
+    );
+
+    return changed;
+}
+
+static bool DrawSpeakerButton(ImDrawList* dl, const char* id, ImVec2 center, float boxSize, bool enabled) {
+    ImVec2 tl(center.x - boxSize * 0.5f, center.y - boxSize * 0.5f);
+    ImGui::SetCursorScreenPos(tl);
+    ImGui::InvisibleButton(id, ImVec2(boxSize, boxSize));
+    bool hovered = ImGui::IsItemHovered();
+    bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+
+    if (hovered) {
+        dl->AddRectFilled(tl, ImVec2(tl.x + boxSize, tl.y + boxSize), IM_COL32(230, 30, 100, 48), 5.0f);
+        dl->AddRect(tl, ImVec2(tl.x + boxSize, tl.y + boxSize), IM_COL32(230, 30, 100, 210), 5.0f, 0, 1.5f);
+    }
+
+    float r = boxSize * 0.34f;
+    ImU32 iconCol = enabled ? IM_COL32(245, 245, 250, 255) : IM_COL32(130, 132, 142, 220);
+
+    // Speaker rear box
+    float bx0 = center.x - r * 0.85f;
+    float bx1 = center.x - r * 0.32f;
+    float by0 = center.y - r * 0.38f;
+    float by1 = center.y + r * 0.38f;
+    dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), iconCol, 1.0f);
+
+    // Speaker cone (quad)
+    float cx1 = center.x + r * 0.22f;
+    dl->AddQuadFilled(
+        ImVec2(bx1, by0),
+        ImVec2(cx1, center.y - r * 0.82f),
+        ImVec2(cx1, center.y + r * 0.82f),
+        ImVec2(bx1, by1),
+        iconCol
+    );
+
+    if (enabled) {
+        // Two sound wave arcs
+        ImU32 waveCol = hovered ? IM_COL32(34, 212, 162, 255) : IM_COL32(22, 185, 140, 245);
+        float stroke = std::max(1.8f, boxSize * 0.065f);
+        dl->PathArcTo(ImVec2(cx1, center.y), r * 0.48f, -0.78f, 0.78f, 12);
+        dl->PathStroke(waveCol, 0, stroke);
+        dl->PathArcTo(ImVec2(cx1, center.y), r * 0.82f, -0.82f, 0.82f, 14);
+        dl->PathStroke(waveCol, 0, stroke);
+    } else {
+        // Bold diagonal slash for muted state
+        float slashR = r * 0.92f;
+        float stroke = std::max(2.4f, boxSize * 0.09f);
+        // Dark outline under slash for crispness
+        dl->AddLine(
+            ImVec2(center.x - slashR, center.y - slashR),
+            ImVec2(center.x + slashR, center.y + slashR),
+            IM_COL32(10, 10, 14, 220),
+            stroke + 2.0f
+        );
+        dl->AddLine(
+            ImVec2(center.x - slashR, center.y - slashR),
+            ImVec2(center.x + slashR, center.y + slashR),
+            IM_COL32(235, 45, 105, 255),
+            stroke
+        );
+    }
+
+    return clicked;
+}
+
+// ============================================================================
+// Render the 3 Custom BGM Rows Inside the Sound Settings Red Box
+// ============================================================================
+static void RenderSoundSettingsRows(float fbW, float fbH) {
+    // Compute 16:9 centered UI frame matching Unreal Engine's default viewport scaling
+    float uiW = fbW;
+    float uiH = fbH;
+    float uiX = 0.0f;
+    float uiY = 0.0f;
+    const float targetAspect = 16.0f / 9.0f;
+    const float curAspect = fbW / std::max(1.0f, fbH);
+    if (curAspect > targetAspect + 0.001f) {
+        uiH = fbH;
+        uiW = fbH * targetAspect;
+        uiX = (fbW - uiW) * 0.5f;
+    } else if (curAspect < targetAspect - 0.001f) {
+        uiW = fbW;
+        uiH = fbW / targetAspect;
+        uiY = (fbH - uiH) * 0.5f;
+    }
+
+    // Exact rectangle matching the red box in the Sound Settings screenshot
+    const float panelX = uiX + uiW * 0.036f;
+    const float panelY = uiY + uiH * 0.592f;
+    const float panelW = uiW * 0.918f;
+    const float panelH = uiH * 0.214f;
+    const float scale = uiH / 1080.0f;
+
+    {
+        std::lock_guard<std::mutex> lock(g_RectMutex);
+        g_PanelX = panelX;
+        g_PanelY = panelY;
+        g_PanelW = panelW;
+        g_PanelH = panelH;
+    }
+
+    ImGui::SetNextWindowPos(ImVec2(panelX, panelY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panelW, panelH), ImGuiCond_Always);
+
+    ImGuiWindowFlags winFlags =
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    if (g_FontMain) ImGui::PushFont(g_FontMain);
+
+    bool anySliderNow = false;
+    if (ImGui::Begin("##YuaiSoundRows", nullptr, winFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ModSettings cur = g_Cb.getSettings ? g_Cb.getSettings() : ModSettings{};
+
+        const float rowGap = std::max(6.0f, panelH * 0.065f);
+        const float rowH = (panelH - rowGap * 2.0f) / 3.0f;
+        const float padX = 16.0f * scale;
+        const float fontH = ImGui::GetTextLineHeight();
+
+        // Column widths proportional to panelW
+        const float colNameW   = panelW * 0.345f;
+        const float colThreshW = panelW * 0.285f;
+        const float colDbW     = panelW * 0.285f;
+        const float colSpkW    = panelW - colNameW - colThreshW - colDbW;
+
+        const ImVec2 mousePos = ImGui::GetIO().MousePos;
+
+        for (int i = 0; i < kTrackCount; ++i) {
+            const TrackSlotConfig& tr = cur.tracks[i];
+            const float rx = panelX;
+            const float ry = panelY + i * (rowH + rowGap);
+            const ImVec2 rMin(rx, ry);
+            const ImVec2 rMax(rx + panelW, ry + rowH);
+
+            const bool rowHovered = (mousePos.x >= rMin.x && mousePos.x <= rMax.x &&
+                                     mousePos.y >= rMin.y && mousePos.y <= rMax.y);
+
+            // Row pill background matching game's volume rows
+            ImU32 bgCol = tr.enabled ? IM_COL32(10, 10, 14, 222) : IM_COL32(10, 10, 14, 155);
+            dl->AddRectFilled(rMin, rMax, bgCol, 6.0f * scale);
+            ImU32 borderCol = rowHovered ? IM_COL32(230, 30, 100, 255) : IM_COL32(62, 62, 74, 150);
+            float borderThick = rowHovered ? std::max(2.0f, 2.2f * scale) : std::max(1.0f, 1.0f * scale);
+            dl->AddRect(rMin, rMax, borderCol, 6.0f * scale, 0, borderThick);
+
+            const float textY = ry + (rowH - fontH) * 0.5f;
+            const ImU32 textCol = tr.enabled ? IM_COL32(248, 248, 252, 255) : IM_COL32(145, 145, 155, 220);
+            const ImU32 labelCol = tr.enabled ? IM_COL32(205, 205, 215, 240) : IM_COL32(125, 125, 135, 200);
+
+            // ---- Column 1: Song Name (clickable to replace audio file; right-click resets to built-in) ----
+            {
+                const float btnX = rx + padX * 0.6f;
+                const float btnY = ry + 4.0f * scale;
+                const float btnW = colNameW - padX * 1.1f;
+                const float btnH = rowH - 8.0f * scale;
+
+                char btnId[32]{};
+                std::snprintf(btnId, sizeof(btnId), "##SongPick_%d", i);
+                ImGui::SetCursorScreenPos(ImVec2(btnX, btnY));
+                ImGui::InvisibleButton(btnId, ImVec2(btnW, btnH));
+                bool nameHovered = ImGui::IsItemHovered();
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                    OpenAudioFilePickerAsync(i);
+                } else if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                    if (g_Cb.onTrackFileChanged) {
+                        g_Cb.onTrackFileChanged(i, L"");
+                    }
+                }
+
+                if (nameHovered) {
+                    dl->AddRectFilled(
+                        ImVec2(btnX, btnY),
+                        ImVec2(btnX + btnW, btnY + btnH),
+                        IM_COL32(230, 30, 100, 42),
+                        4.0f * scale
+                    );
+                }
+
+                // Clip song title nicely so long filenames never overflow
+                std::string dispUtf8 = WideToUtf8(GetDisplayNameForTrack(tr));
+                const float tagReserve = nameHovered ? (54.0f * scale) : (8.0f * scale);
+                dl->PushClipRect(ImVec2(btnX + 6.0f * scale, ry), ImVec2(btnX + btnW - tagReserve, ry + rowH), true);
+                dl->AddText(ImVec2(btnX + 8.0f * scale, textY), nameHovered ? IM_COL32(255, 255, 255, 255) : textCol, dispUtf8.c_str());
+                dl->PopClipRect();
+
+                if (nameHovered) {
+                    const char* hint = "\u66f4\u6362"; // 更换
+                    ImVec2 hSz = ImGui::CalcTextSize(hint);
+                    dl->AddText(ImVec2(btnX + btnW - hSz.x - 8.0f * scale, textY), IM_COL32(255, 110, 160, 255), hint);
+
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted("\u5de6\u952e\uff1a\u9009\u62e9\u672c\u5730\u97f3\u9891 (mp3 / wav / ogg / flac)");
+                    ImGui::TextUnformatted("\u53f3\u952e\uff1a\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2");
+                    ImGui::EndTooltip();
+                }
+            }
+
+            // Subtle vertical divider
+            dl->AddLine(
+                ImVec2(rx + colNameW, ry + rowH * 0.22f),
+                ImVec2(rx + colNameW, ry + rowH * 0.78f),
+                IM_COL32(90, 92, 104, 120),
+                1.0f
+            );
+
+            // ---- Column 2: Threshold Percent (5% .. 100%) ----
+            {
+                const float cx = rx + colNameW + padX * 0.6f;
+                const char* lbl = "\u9608\u503c"; // 阈值
+                dl->AddText(ImVec2(cx, textY), labelCol, lbl);
+                float lblW = ImGui::CalcTextSize(lbl).x;
+
+                char valBuf[32]{};
+                std::snprintf(valBuf, sizeof(valBuf), "%d%%", tr.thresholdPercent);
+                float valX = cx + lblW + 10.0f * scale;
+                float valSlotW = 54.0f * scale;
+                dl->AddText(ImVec2(valX, textY), textCol, valBuf);
+
+                float arrowSz = std::max(14.0f, rowH * 0.42f);
+                float leftArrowX = valX + valSlotW + arrowSz * 0.6f;
+                float rightArrowX = rx + colNameW + colThreshW - padX * 0.7f - arrowSz * 0.5f;
+                float sliderX = leftArrowX + arrowSz * 0.9f;
+                float sliderW = std::max(40.0f, rightArrowX - arrowSz * 0.9f - sliderX);
+                float midY = ry + rowH * 0.5f;
+
+                char idL[32]{}, idR[32]{}, idS[32]{};
+                std::snprintf(idL, sizeof(idL), "##ThL_%d", i);
+                std::snprintf(idR, sizeof(idR), "##ThR_%d", i);
+                std::snprintf(idS, sizeof(idS), "##ThS_%d", i);
+
+                int newTh = tr.thresholdPercent;
+                bool changed = false;
+
+                if (DrawArrowButton(dl, idL, ImVec2(leftArrowX, midY), arrowSz, false, rowHovered)) {
+                    newTh = std::clamp(newTh - 5, 5, 100);
+                    changed = (newTh != tr.thresholdPercent);
+                }
+
+                float norm = static_cast<float>(tr.thresholdPercent - 5) / 95.0f;
+                bool slActive = false;
+                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.18f), sliderW, rowH * 0.64f, norm, slActive)) {
+                    newTh = std::clamp(static_cast<int>(std::lround(5.0f + norm * 95.0f)), 5, 100);
+                    changed = (newTh != tr.thresholdPercent);
+                }
+                if (slActive) anySliderNow = true;
+
+                if (DrawArrowButton(dl, idR, ImVec2(rightArrowX, midY), arrowSz, true, rowHovered)) {
+                    newTh = std::clamp(newTh + 5, 5, 100);
+                    changed = (newTh != tr.thresholdPercent);
+                }
+
+                if (changed && g_Cb.onTrackThresholdChanged) {
+                    g_Cb.onTrackThresholdChanged(i, newTh);
+                }
+            }
+
+            // ---- Column 3: Strength / Volume in dB (-24 .. +6 dB) ----
+            {
+                const float colStart = rx + colNameW + colThreshW;
+                dl->AddLine(
+                    ImVec2(colStart, ry + rowH * 0.22f),
+                    ImVec2(colStart, ry + rowH * 0.78f),
+                    IM_COL32(90, 92, 104, 120),
+                    1.0f
+                );
+
+                const float cx = colStart + padX * 0.6f;
+                const char* lbl = "\u5f3a\u5ea6"; // 强度
+                dl->AddText(ImVec2(cx, textY), labelCol, lbl);
+                float lblW = ImGui::CalcTextSize(lbl).x;
+
+                int dbInt = static_cast<int>(std::lround(tr.volumeDb));
+                char valBuf[32]{};
+                std::snprintf(valBuf, sizeof(valBuf), "%+ddB", dbInt);
+                if (dbInt == 0) std::snprintf(valBuf, sizeof(valBuf), "0dB");
+
+                float valX = cx + lblW + 10.0f * scale;
+                float valSlotW = 58.0f * scale;
+                dl->AddText(ImVec2(valX, textY), textCol, valBuf);
+
+                float arrowSz = std::max(14.0f, rowH * 0.42f);
+                float leftArrowX = valX + valSlotW + arrowSz * 0.6f;
+                float rightArrowX = colStart + colDbW - padX * 0.7f - arrowSz * 0.5f;
+                float sliderX = leftArrowX + arrowSz * 0.9f;
+                float sliderW = std::max(40.0f, rightArrowX - arrowSz * 0.9f - sliderX);
+                float midY = ry + rowH * 0.5f;
+
+                char idL[32]{}, idR[32]{}, idS[32]{};
+                std::snprintf(idL, sizeof(idL), "##DbL_%d", i);
+                std::snprintf(idR, sizeof(idR), "##DbR_%d", i);
+                std::snprintf(idS, sizeof(idS), "##DbS_%d", i);
+
+                float newDb = tr.volumeDb;
+                bool changed = false;
+
+                if (DrawArrowButton(dl, idL, ImVec2(leftArrowX, midY), arrowSz, false, rowHovered)) {
+                    newDb = std::clamp(std::round(newDb) - 1.0f, -24.0f, 6.0f);
+                    changed = (std::fabs(newDb - tr.volumeDb) > 0.01f);
+                }
+
+                float norm = (tr.volumeDb + 24.0f) / 30.0f;
+                bool slActive = false;
+                if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.18f), sliderW, rowH * 0.64f, norm, slActive)) {
+                    newDb = std::clamp(std::round(-24.0f + norm * 30.0f), -24.0f, 6.0f);
+                    changed = (std::fabs(newDb - tr.volumeDb) > 0.01f);
+                }
+                if (slActive) anySliderNow = true;
+
+                if (DrawArrowButton(dl, idR, ImVec2(rightArrowX, midY), arrowSz, true, rowHovered)) {
+                    newDb = std::clamp(std::round(newDb) + 1.0f, -24.0f, 6.0f);
+                    changed = (std::fabs(newDb - tr.volumeDb) > 0.01f);
+                }
+
+                if (changed && g_Cb.onTrackVolumeDbChanged) {
+                    g_Cb.onTrackVolumeDbChanged(i, newDb);
+                }
+            }
+
+            // ---- Column 4: Speaker Toggle Icon ----
+            {
+                const float colStart = rx + colNameW + colThreshW + colDbW;
+                const float spkCenterX = colStart + colSpkW * 0.5f;
+                const float spkCenterY = ry + rowH * 0.5f;
+                const float spkBox = std::min(rowH * 0.80f, colSpkW * 0.72f);
+
+                char idSpk[32]{};
+                std::snprintf(idSpk, sizeof(idSpk), "##Spk_%d", i);
+                if (DrawSpeakerButton(dl, idSpk, ImVec2(spkCenterX, spkCenterY), spkBox, tr.enabled)) {
+                    if (g_Cb.onTrackEnabledChanged) {
+                        g_Cb.onTrackEnabledChanged(i, !tr.enabled);
+                    }
+                }
+            }
+        }
+    }
+    ImGui::End();
+
+    if (g_FontMain) ImGui::PopFont();
+    ImGui::PopStyleVar(2);
+    g_AnySliderActive.store(anySliderNow);
+}
+
+// ============================================================================
+// D3D12 Helpers
+// ============================================================================
+static void WaitD3D12GpuIdle() {
+    ID3D12CommandQueue* q = g_D3D12Queue.load();
+    if (!q || !g_D3D12Fence || !g_D3D12FenceEvent) return;
+    UINT64 val = g_D3D12NextFenceVal++;
+    if (SUCCEEDED(q->Signal(g_D3D12Fence, val))) {
+        if (g_D3D12Fence->GetCompletedValue() < val) {
+            g_D3D12Fence->SetEventOnCompletion(val, g_D3D12FenceEvent);
+            WaitForSingleObject(g_D3D12FenceEvent, 2000);
+        }
+    }
+}
+
+static void ReleaseD3D12BackBuffers() {
+    WaitD3D12GpuIdle();
+    for (auto& f : g_D3D12Frames) {
+        if (f.backBuffer) {
+            f.backBuffer->Release();
+            f.backBuffer = nullptr;
+        }
+    }
+}
+
+static bool CreateD3D12BackBuffers(IDXGISwapChain* swapChain) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swapChain->GetDesc(&sd)) || sd.BufferCount == 0) return false;
+
+    const UINT count = sd.BufferCount;
+    if (g_D3D12Frames.size() != count) {
+        for (auto& f : g_D3D12Frames) {
+            if (f.backBuffer) f.backBuffer->Release();
+            if (f.allocator) f.allocator->Release();
+        }
+        g_D3D12Frames.clear();
+        g_D3D12Frames.resize(count);
+
+        if (g_D3D12RtvHeap) { g_D3D12RtvHeap->Release(); g_D3D12RtvHeap = nullptr; }
+        D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
+        rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvDesc.NumDescriptors = count;
+        rtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        if (FAILED(g_D3D12Device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_D3D12RtvHeap)))) {
+            return false;
+        }
+    }
+
+    const UINT rtvStep = g_D3D12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvStart = g_D3D12RtvHeap->GetCPUDescriptorHandleForHeapStart();
+
+    for (UINT i = 0; i < count; ++i) {
+        if (!g_D3D12Frames[i].allocator) {
+            if (FAILED(g_D3D12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_D3D12Frames[i].allocator)))) {
+                return false;
+            }
+        }
+        ID3D12Resource* bb = nullptr;
+        if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&bb)))) {
+            return false;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = rtvStart;
+        handle.ptr += static_cast<SIZE_T>(i) * rtvStep;
+        g_D3D12Device->CreateRenderTargetView(bb, nullptr, handle);
+        g_D3D12Frames[i].backBuffer = bb;
+        g_D3D12Frames[i].rtvHandle = handle;
+    }
+    return true;
+}
+
+static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swapChain->GetDesc(&sd)) || !sd.OutputWindow) return false;
+
+    // Try D3D12 first (UE5 default on Windows)
+    ID3D12Device* dev12 = nullptr;
+    if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&dev12))) && dev12) {
+        if (!g_D3D12Queue.load()) {
+            dev12->Release();
+            return false; // Wait until ExecuteCommandLists captures the Direct command queue
+        }
+
+        g_D3D12Device = dev12;
+        g_Api = GfxApi::D3D12;
+        g_Hwnd = sd.OutputWindow;
+
+        D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+        srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srvDesc.NumDescriptors = 4;
+        srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(g_D3D12Device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_D3D12SrvHeap)))) {
+            return false;
+        }
+
+        if (!CreateD3D12BackBuffers(swapChain)) {
+            return false;
+        }
+
+        if (FAILED(g_D3D12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_D3D12Frames[0].allocator, nullptr, IID_PPV_ARGS(&g_D3D12CmdList)))) {
+            return false;
+        }
+        g_D3D12CmdList->Close();
+
+        if (FAILED(g_D3D12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_D3D12Fence)))) {
+            return false;
+        }
+        g_D3D12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+
+        float fontPx = std::clamp(static_cast<float>(sd.BufferDesc.Height) * 0.022f, 16.0f, 36.0f);
+        LoadBuiltInGameFont(fontPx);
+
+        ImGui_ImplWin32_Init(g_Hwnd);
+        ImGui_ImplDX12_Init(
+            g_D3D12Device,
+            static_cast<int>(sd.BufferCount),
+            sd.BufferDesc.Format,
+            g_D3D12SrvHeap,
+            g_D3D12SrvHeap->GetCPUDescriptorHandleForHeapStart(),
+            g_D3D12SrvHeap->GetGPUDescriptorHandleForHeapStart()
+        );
+
+        g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc)));
+        g_ImGuiReady = true;
+        LogOverlay("OverlayUI initialized on Direct3D 12!");
+        return true;
+    }
+
+    // Fallback: D3D11 (-dx11 launch option)
+    ID3D11Device* dev11 = nullptr;
+    if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&dev11))) && dev11) {
+        g_D3D11Device = dev11;
+        g_D3D11Device->GetImmediateContext(&g_D3D11Ctx);
+        g_Api = GfxApi::D3D11;
+        g_Hwnd = sd.OutputWindow;
+
+        ID3D11Texture2D* bb = nullptr;
+        if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&bb))) && bb) {
+            g_D3D11Device->CreateRenderTargetView(bb, nullptr, &g_D3D11Rtv);
+            bb->Release();
+        }
+
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+
+        float fontPx = std::clamp(static_cast<float>(sd.BufferDesc.Height) * 0.022f, 16.0f, 36.0f);
+        LoadBuiltInGameFont(fontPx);
+
+        ImGui_ImplWin32_Init(g_Hwnd);
+        ImGui_ImplDX11_Init(g_D3D11Device, g_D3D11Ctx);
+
+        g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc)));
+        g_ImGuiReady = true;
+        LogOverlay("OverlayUI initialized on Direct3D 11!");
+        return true;
+    }
+
+    return false;
+}
+
+// ============================================================================
+// DXGI & D3D12 Hooks
+// ============================================================================
+static void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* queue, UINT numCmdLists, ID3D12CommandList* const* ppCmdLists) {
+    if (!g_D3D12Queue.load() && queue) {
+        ID3D12Device* targetDev = g_SwapChainDevice12.load();
+        if (targetDev) {
+            D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
+            if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                ID3D12Device* qDev = nullptr;
+                if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+                    if (qDev == targetDev) {
+                        g_D3D12Queue.store(queue);
+                    }
+                    qDev->Release();
+                }
+            }
+        }
+    }
+    g_OrigExecuteCommandLists(queue, numCmdLists, ppCmdLists);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT flags) {
+    if (g_ImGuiReady) {
+        if (g_Api == GfxApi::D3D12) {
+            ReleaseD3D12BackBuffers();
+        } else if (g_Api == GfxApi::D3D11) {
+            if (g_D3D11Rtv) {
+                g_D3D11Rtv->Release();
+                g_D3D11Rtv = nullptr;
+            }
+        }
+    }
+    return g_OrigResizeBuffers(swapChain, bufferCount, width, height, newFormat, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags) {
+    if (g_ShuttingDown.load()) {
+        return g_OrigPresent(swapChain, syncInterval, flags);
+    }
+
+    // Record swapchain's D3D12 device early so ExecuteCommandLists captures the exact matching Direct queue
+    if (!g_SwapChainDevice12.load() && !g_ImGuiReady) {
+        ID3D12Device* d12 = nullptr;
+        if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&d12))) && d12) {
+            g_SwapChainDevice12.store(d12);
+            d12->Release();
+        }
+    }
+
+    const bool visible = g_Cb.isSoundTabVisible ? g_Cb.isSoundTabVisible() : false;
+    g_VisibleNow.store(visible);
+
+    if (!visible) {
+        g_AnySliderActive.store(false);
+        return g_OrigPresent(swapChain, syncInterval, flags);
+    }
+
+    if (!g_ImGuiReady) {
+        if (!InitImGuiForSwapChain(swapChain)) {
+            return g_OrigPresent(swapChain, syncInterval, flags);
+        }
+    }
+
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swapChain->GetDesc(&sd))) {
+        return g_OrigPresent(swapChain, syncInterval, flags);
+    }
+
+    const float fbW = static_cast<float>(sd.BufferDesc.Width);
+    const float fbH = static_cast<float>(sd.BufferDesc.Height);
+
+    if (g_Api == GfxApi::D3D12) {
+        ID3D12CommandQueue* queue = g_D3D12Queue.load();
+        IDXGISwapChain3* sc3 = nullptr;
+        if (!queue || FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
+            return g_OrigPresent(swapChain, syncInterval, flags);
+        }
+
+        if (g_D3D12Frames.empty() || g_D3D12Frames[0].backBuffer == nullptr) {
+            if (!CreateD3D12BackBuffers(swapChain)) {
+                sc3->Release();
+                return g_OrigPresent(swapChain, syncInterval, flags);
+            }
+        }
+
+        UINT idx = sc3->GetCurrentBackBufferIndex();
+        sc3->Release();
+        if (idx >= g_D3D12Frames.size() || !g_D3D12Frames[idx].backBuffer) {
+            return g_OrigPresent(swapChain, syncInterval, flags);
+        }
+
+        D3D12FrameCtx& frame = g_D3D12Frames[idx];
+        if (frame.fenceValue != 0 && g_D3D12Fence->GetCompletedValue() < frame.fenceValue) {
+            g_D3D12Fence->SetEventOnCompletion(frame.fenceValue, g_D3D12FenceEvent);
+            WaitForSingleObject(g_D3D12FenceEvent, 1000);
+        }
+
+        ImGui_ImplDX12_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+
+        RenderSoundSettingsRows(fbW, fbH);
+
+        ImGui::Render();
+
+        frame.allocator->Reset();
+        g_D3D12CmdList->Reset(frame.allocator, nullptr);
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = frame.backBuffer;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        g_D3D12CmdList->ResourceBarrier(1, &barrier);
+
+        g_D3D12CmdList->OMSetRenderTargets(1, &frame.rtvHandle, FALSE, nullptr);
+        ID3D12DescriptorHeap* heaps[] = { g_D3D12SrvHeap };
+        g_D3D12CmdList->SetDescriptorHeaps(1, heaps);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
+
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        g_D3D12CmdList->ResourceBarrier(1, &barrier);
+        g_D3D12CmdList->Close();
+
+        ID3D12CommandList* cmdLists[] = { g_D3D12CmdList };
+        g_OrigExecuteCommandLists(queue, 1, cmdLists);
+
+        frame.fenceValue = g_D3D12NextFenceVal++;
+        queue->Signal(g_D3D12Fence, frame.fenceValue);
+    } else if (g_Api == GfxApi::D3D11) {
+        if (!g_D3D11Rtv) {
+            ID3D11Texture2D* bb = nullptr;
+            if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&bb))) && bb) {
+                g_D3D11Device->CreateRenderTargetView(bb, nullptr, &g_D3D11Rtv);
+                bb->Release();
+            }
+        }
+        if (g_D3D11Rtv) {
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+
+            RenderSoundSettingsRows(fbW, fbH);
+
+            ImGui::Render();
+            g_D3D11Ctx->OMSetRenderTargets(1, &g_D3D11Rtv, nullptr);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
+    }
+
+    return g_OrigPresent(swapChain, syncInterval, flags);
+}
+
+// ============================================================================
+// Dummy Device Creation to Obtain DXGI SwapChain & D3D12 Queue VTable Pointers
+// ============================================================================
+static bool InstallGraphicsHooks() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"YuaiDummyDxgiClass";
+    RegisterClassExW(&wc);
+
+    HWND dummyHwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!dummyHwnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return false;
+    }
+
+    void* fnPresent = nullptr;
+    void* fnResizeBuffers = nullptr;
+    void* fnExecCmdLists = nullptr;
+
+    // 1. Get IDXGISwapChain::Present (8) and ResizeBuffers (13) via lightweight D3D11 dummy swapchain
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = dummyHwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    ID3D11Device* d11 = nullptr;
+    ID3D11DeviceContext* c11 = nullptr;
+    IDXGISwapChain* sc = nullptr;
+    D3D_FEATURE_LEVEL fl{};
+    if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &d11, &fl, &c11)) && sc) {
+        void** vtbl = *reinterpret_cast<void***>(sc);
+        fnPresent = vtbl[8];
+        fnResizeBuffers = vtbl[13];
+        sc->Release();
+        if (c11) c11->Release();
+        if (d11) d11->Release();
+    }
+
+    // 2. Get ID3D12CommandQueue::ExecuteCommandLists (10) via lightweight D3D12 dummy device/queue
+    ID3D12Device* d12 = nullptr;
+    if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d12))) && d12) {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12CommandQueue* q = nullptr;
+        if (SUCCEEDED(d12->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) && q) {
+            void** qvtbl = *reinterpret_cast<void***>(q);
+            fnExecCmdLists = qvtbl[10];
+            q->Release();
+        }
+        d12->Release();
+    }
+
+    DestroyWindow(dummyHwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    if (!fnPresent || !fnResizeBuffers) {
+        LogOverlay("ERROR: Could not resolve DXGI SwapChain vtable.");
+        return false;
+    }
+
+    if (MH_CreateHook(fnPresent, &Hook_Present, reinterpret_cast<void**>(&g_OrigPresent)) != MH_OK) {
+        return false;
+    }
+    if (MH_CreateHook(fnResizeBuffers, &Hook_ResizeBuffers, reinterpret_cast<void**>(&g_OrigResizeBuffers)) != MH_OK) {
+        return false;
+    }
+    if (fnExecCmdLists) {
+        MH_CreateHook(fnExecCmdLists, &Hook_ExecuteCommandLists, reinterpret_cast<void**>(&g_OrigExecuteCommandLists));
+    }
+
+    MH_EnableHook(fnPresent);
+    MH_EnableHook(fnResizeBuffers);
+    if (fnExecCmdLists) {
+        MH_EnableHook(fnExecCmdLists);
+    }
+
+    LogOverlay("DXGI Present / ResizeBuffers / D3D12 ExecuteCommandLists hooks installed!");
+    return true;
+}
+
+} // anonymous namespace
+
+namespace OverlayUI {
+
+bool Initialize(const OverlayCallbacks& callbacks) {
+    if (g_Initialized.exchange(true)) {
+        return true;
+    }
+    g_Cb = callbacks;
+    return InstallGraphicsHooks();
+}
+
+void Shutdown() {
+    g_ShuttingDown.store(true);
+    if (g_Hwnd && g_OrigWndProc) {
+        SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OrigWndProc));
+        g_OrigWndProc = nullptr;
+    }
+    if (g_ImGuiReady) {
+        if (g_Api == GfxApi::D3D12) {
+            ReleaseD3D12BackBuffers();
+            ImGui_ImplDX12_Shutdown();
+        } else if (g_Api == GfxApi::D3D11) {
+            if (g_D3D11Rtv) { g_D3D11Rtv->Release(); g_D3D11Rtv = nullptr; }
+            ImGui_ImplDX11_Shutdown();
+        }
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        g_ImGuiReady = false;
+    }
+}
+
+} // namespace OverlayUI
