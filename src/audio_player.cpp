@@ -147,7 +147,21 @@ static bool InitSlotInternal(ma_engine* engine, HMODULE selfMod, TrackRuntime& s
 }
 
 MultiTrackBgmPlayer::~MultiTrackBgmPlayer() {
+    if (m_ProcessExiting.load()) {
+        if (m_Worker.joinable()) {
+            m_Worker.detach();
+        }
+        return;
+    }
     Shutdown();
+}
+
+void MultiTrackBgmPlayer::DetachForProcessExit() {
+    m_ProcessExiting.store(true);
+    m_Running.store(false);
+    if (m_Worker.joinable()) {
+        m_Worker.detach();
+    }
 }
 
 bool MultiTrackBgmPlayer::Initialize(HMODULE selfModule, const ModSettings& settings) {

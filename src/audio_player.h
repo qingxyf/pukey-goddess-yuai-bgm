@@ -15,6 +15,7 @@ public:
 
     bool Initialize(HMODULE selfModule, const ModSettings& settings);
     void Shutdown();
+    void DetachForProcessExit();
 
     // Hot-reload a single track slot (customFilePath empty => use embedded resource)
     bool ReloadSlot(int slotIdx, const std::wstring& customFilePath, int resourceId);
@@ -40,6 +41,7 @@ private:
     std::mutex m_Mutex;
 
     std::atomic<bool>  m_Running{ false };
+    std::atomic<bool>  m_ProcessExiting{ false };
     std::atomic<int>   m_TargetSlot{ -1 };
     std::atomic<bool>  m_Paused{ false };
     std::atomic<float> m_GameVolumeScale{ 1.0f };

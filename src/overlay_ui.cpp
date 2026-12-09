@@ -50,7 +50,7 @@ static std::atomic<bool> g_AnySliderActive{ false };
 
 // Current panel bounds in client pixels (updated every frame in Present)
 static std::mutex g_RectMutex;
-static std::mutex g_ImGuiMutex;
+static std::recursive_mutex g_ImGuiMutex;
 static float g_PanelX = 0.0f, g_PanelY = 0.0f, g_PanelW = 0.0f, g_PanelH = 0.0f;
 
 // Window & WndProc
@@ -144,39 +144,43 @@ static bool IsPointInPanel(float x, float y) {
 }
 
 static LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (g_FileDialogOpen.load()) {
-        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
-            return 0;
-        }
-    }
-
-    if (g_ImGuiReady && g_VisibleNow.load()) {
-        // Always forward to ImGui under mutex so WndProc (GameThread) and Present (RHIThread) never race
-        {
-            std::lock_guard<std::mutex> lock(g_ImGuiMutex);
-            if (g_ImGuiReady) {
-                ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+    try {
+        if (g_FileDialogOpen.load()) {
+            if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+                return 0;
             }
         }
 
-        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
-            float mx = static_cast<float>(GET_X_LPARAM(lParam));
-            float my = static_cast<float>(GET_Y_LPARAM(lParam));
-
-            if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
-                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                ScreenToClient(hWnd, &pt);
-                mx = static_cast<float>(pt.x);
-                my = static_cast<float>(pt.y);
+        if (g_ImGuiReady && g_VisibleNow.load()) {
+            // Always forward to ImGui under recursive_mutex (never held across CallWindowProcW)
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
+                if (g_ImGuiReady) {
+                    ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+                }
             }
 
-            if (g_AnySliderActive.load() || IsPointInPanel(mx, my)) {
-                // Swallow click/drag/wheel events inside our 3-row box so game UI doesn't double-react
-                if (msg != WM_MOUSEMOVE) {
-                    return 0;
+            if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+                float mx = static_cast<float>(GET_X_LPARAM(lParam));
+                float my = static_cast<float>(GET_Y_LPARAM(lParam));
+
+                if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+                    POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                    ScreenToClient(hWnd, &pt);
+                    mx = static_cast<float>(pt.x);
+                    my = static_cast<float>(pt.y);
+                }
+
+                if (g_AnySliderActive.load() || IsPointInPanel(mx, my)) {
+                    // Swallow click/drag/wheel events inside our 3-row box so game UI doesn't double-react
+                    if (msg != WM_MOUSEMOVE) {
+                        return 0;
+                    }
                 }
             }
         }
+    } catch (...) {
+        LogOverlay("ERROR: Exception caught in Hook_WndProc");
     }
 
     return CallWindowProcW(g_OrigWndProc, hWnd, msg, wParam, lParam);
@@ -951,8 +955,8 @@ static void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* queue
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT flags) {
-    {
-        std::lock_guard<std::mutex> lock(g_ImGuiMutex);
+    try {
+        std::lock_guard<std::recursive_mutex> lock(g_ImGuiMutex);
         if (g_ImGuiReady) {
             if (g_Api == GfxApi::D3D12) {
                 ReleaseD3D12BackBuffers();
@@ -963,6 +967,8 @@ static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* swapChain, U
                 }
             }
         }
+    } catch (...) {
+        LogOverlay("ERROR: Exception caught in Hook_ResizeBuffers");
     }
     return g_OrigResizeBuffers(swapChain, bufferCount, width, height, newFormat, flags);
 }
@@ -972,131 +978,126 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* swapChain, UINT sy
         return g_OrigPresent(swapChain, syncInterval, flags);
     }
 
-    // Record swapchain's D3D12 device early so ExecuteCommandLists captures the exact matching Direct queue
-    if (!g_SwapChainDevice12.load() && !g_ImGuiReady) {
-        ID3D12Device* d12 = nullptr;
-        if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&d12))) && d12) {
-            g_SwapChainDevice12.store(d12);
-            d12->Release();
-        }
-    }
-
-    const bool visible = g_Cb.isSoundTabVisible ? g_Cb.isSoundTabVisible() : false;
-    g_VisibleNow.store(visible);
-
-    if (!visible) {
-        g_AnySliderActive.store(false);
-        return g_OrigPresent(swapChain, syncInterval, flags);
-    }
-
-    std::lock_guard<std::mutex> imguiLock(g_ImGuiMutex);
-
-    if (!g_ImGuiReady) {
-        if (!InitImGuiForSwapChain(swapChain)) {
-            return g_OrigPresent(swapChain, syncInterval, flags);
-        }
-    }
-
-    DXGI_SWAP_CHAIN_DESC sd{};
-    if (FAILED(swapChain->GetDesc(&sd))) {
-        return g_OrigPresent(swapChain, syncInterval, flags);
-    }
-
-    const float fbW = static_cast<float>(sd.BufferDesc.Width);
-    const float fbH = static_cast<float>(sd.BufferDesc.Height);
-
-    if (g_Api == GfxApi::D3D12) {
-        ID3D12CommandQueue* queue = g_D3D12Queue.load();
-        IDXGISwapChain3* sc3 = nullptr;
-        if (!queue || FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
-            return g_OrigPresent(swapChain, syncInterval, flags);
-        }
-
-        if (g_D3D12Frames.empty() || g_D3D12Frames[0].backBuffer == nullptr) {
-            if (!CreateD3D12BackBuffers(swapChain)) {
-                sc3->Release();
-                return g_OrigPresent(swapChain, syncInterval, flags);
+    try {
+        // Record swapchain's D3D12 device early so ExecuteCommandLists captures the exact matching Direct queue
+        if (!g_SwapChainDevice12.load() && !g_ImGuiReady) {
+            ID3D12Device* d12 = nullptr;
+            if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&d12))) && d12) {
+                g_SwapChainDevice12.store(d12);
+                d12->Release();
             }
         }
 
-        UINT idx = sc3->GetCurrentBackBufferIndex();
-        sc3->Release();
-        if (idx >= g_D3D12Frames.size() || !g_D3D12Frames[idx].backBuffer) {
-            return g_OrigPresent(swapChain, syncInterval, flags);
-        }
+        const bool visible = g_Cb.isSoundTabVisible ? g_Cb.isSoundTabVisible() : false;
+        g_VisibleNow.store(visible);
 
-        D3D12FrameCtx& frame = g_D3D12Frames[idx];
-        if (frame.fenceValue != 0 && g_D3D12Fence->GetCompletedValue() < frame.fenceValue) {
-            g_D3D12Fence->SetEventOnCompletion(frame.fenceValue, g_D3D12FenceEvent);
-            WaitForSingleObject(g_D3D12FenceEvent, 1000);
-        }
+        if (visible) {
+            // IMPORTANT: Always unlock g_ImGuiMutex BEFORE calling g_OrigPresent!
+            std::lock_guard<std::recursive_mutex> imguiLock(g_ImGuiMutex);
 
-        ImGui_ImplDX12_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-
-        ImGuiIO& io = ImGui::GetIO();
-        const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
-        const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
-        RenderSoundSettingsRows(drawW, drawH);
-
-        ImGui::Render();
-
-        frame.allocator->Reset();
-        g_D3D12CmdList->Reset(frame.allocator, nullptr);
-
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = frame.backBuffer;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        g_D3D12CmdList->ResourceBarrier(1, &barrier);
-
-        g_D3D12CmdList->OMSetRenderTargets(1, &frame.rtvHandle, FALSE, nullptr);
-        ID3D12DescriptorHeap* heaps[] = { g_D3D12SrvHeap };
-        g_D3D12CmdList->SetDescriptorHeaps(1, heaps);
-        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
-
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-        g_D3D12CmdList->ResourceBarrier(1, &barrier);
-        g_D3D12CmdList->Close();
-
-        ID3D12CommandList* cmdLists[] = { g_D3D12CmdList };
-        g_OrigExecuteCommandLists(queue, 1, cmdLists);
-
-        frame.fenceValue = g_D3D12NextFenceVal++;
-        queue->Signal(g_D3D12Fence, frame.fenceValue);
-    } else if (g_Api == GfxApi::D3D11) {
-        if (!g_D3D11Rtv) {
-            ID3D11Texture2D* bb = nullptr;
-            if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&bb))) && bb) {
-                g_D3D11Device->CreateRenderTargetView(bb, nullptr, &g_D3D11Rtv);
-                bb->Release();
+            bool ready = g_ImGuiReady;
+            if (!ready) {
+                ready = InitImGuiForSwapChain(swapChain);
             }
+
+            DXGI_SWAP_CHAIN_DESC sd{};
+            if (ready && SUCCEEDED(swapChain->GetDesc(&sd))) {
+                const float fbW = static_cast<float>(sd.BufferDesc.Width);
+                const float fbH = static_cast<float>(sd.BufferDesc.Height);
+
+                if (g_Api == GfxApi::D3D12) {
+                    ID3D12CommandQueue* queue = g_D3D12Queue.load();
+                    IDXGISwapChain3* sc3 = nullptr;
+                    if (queue && SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+                        bool bbOk = true;
+                        if (g_D3D12Frames.empty() || g_D3D12Frames[0].backBuffer == nullptr) {
+                            bbOk = CreateD3D12BackBuffers(swapChain);
+                        }
+                        UINT idx = bbOk ? sc3->GetCurrentBackBufferIndex() : UINT_MAX;
+                        sc3->Release();
+
+                        if (bbOk && idx < g_D3D12Frames.size() && g_D3D12Frames[idx].backBuffer) {
+                            D3D12FrameCtx& frame = g_D3D12Frames[idx];
+                            if (frame.fenceValue != 0 && g_D3D12Fence->GetCompletedValue() < frame.fenceValue) {
+                                g_D3D12Fence->SetEventOnCompletion(frame.fenceValue, g_D3D12FenceEvent);
+                                WaitForSingleObject(g_D3D12FenceEvent, 1000);
+                            }
+
+                            ImGui_ImplDX12_NewFrame();
+                            ImGui_ImplWin32_NewFrame();
+                            ImGui::NewFrame();
+
+                            ImGuiIO& io = ImGui::GetIO();
+                            const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
+                            const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
+                            RenderSoundSettingsRows(drawW, drawH);
+
+                            ImGui::Render();
+
+                            frame.allocator->Reset();
+                            g_D3D12CmdList->Reset(frame.allocator, nullptr);
+
+                            D3D12_RESOURCE_BARRIER barrier{};
+                            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                            barrier.Transition.pResource = frame.backBuffer;
+                            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            g_D3D12CmdList->ResourceBarrier(1, &barrier);
+
+                            g_D3D12CmdList->OMSetRenderTargets(1, &frame.rtvHandle, FALSE, nullptr);
+                            ID3D12DescriptorHeap* heaps[] = { g_D3D12SrvHeap };
+                            g_D3D12CmdList->SetDescriptorHeaps(1, heaps);
+                            ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_D3D12CmdList);
+
+                            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                            g_D3D12CmdList->ResourceBarrier(1, &barrier);
+                            g_D3D12CmdList->Close();
+
+                            ID3D12CommandList* cmdLists[] = { g_D3D12CmdList };
+                            g_OrigExecuteCommandLists(queue, 1, cmdLists);
+
+                            frame.fenceValue = g_D3D12NextFenceVal++;
+                            queue->Signal(g_D3D12Fence, frame.fenceValue);
+                        }
+                    }
+                } else if (g_Api == GfxApi::D3D11) {
+                    if (!g_D3D11Rtv) {
+                        ID3D11Texture2D* bb = nullptr;
+                        if (SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&bb))) && bb) {
+                            g_D3D11Device->CreateRenderTargetView(bb, nullptr, &g_D3D11Rtv);
+                            bb->Release();
+                        }
+                    }
+                    if (g_D3D11Rtv) {
+                        ImGui_ImplDX11_NewFrame();
+                        ImGui_ImplWin32_NewFrame();
+                        ImGui::NewFrame();
+
+                        ImGuiIO& io = ImGui::GetIO();
+                        const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
+                        const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
+                        RenderSoundSettingsRows(drawW, drawH);
+
+                        ImGui::Render();
+
+                        ID3D11RenderTargetView* prevRtv = nullptr;
+                        ID3D11DepthStencilView* prevDsv = nullptr;
+                        g_D3D11Ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
+                        g_D3D11Ctx->OMSetRenderTargets(1, &g_D3D11Rtv, nullptr);
+                        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                        g_D3D11Ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
+                        if (prevRtv) prevRtv->Release();
+                        if (prevDsv) prevDsv->Release();
+                    }
+                }
+            }
+        } else {
+            g_AnySliderActive.store(false);
         }
-        if (g_D3D11Rtv) {
-            ImGui_ImplDX11_NewFrame();
-            ImGui_ImplWin32_NewFrame();
-            ImGui::NewFrame();
-
-            ImGuiIO& io = ImGui::GetIO();
-            const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
-            const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
-            RenderSoundSettingsRows(drawW, drawH);
-
-            ImGui::Render();
-
-            ID3D11RenderTargetView* prevRtv = nullptr;
-            ID3D11DepthStencilView* prevDsv = nullptr;
-            g_D3D11Ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
-            g_D3D11Ctx->OMSetRenderTargets(1, &g_D3D11Rtv, nullptr);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-            g_D3D11Ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
-            if (prevRtv) prevRtv->Release();
-            if (prevDsv) prevDsv->Release();
-        }
+    } catch (...) {
+        LogOverlay("ERROR: Exception caught in Hook_Present");
     }
 
     return g_OrigPresent(swapChain, syncInterval, flags);
@@ -1202,7 +1203,7 @@ bool Initialize(const OverlayCallbacks& callbacks) {
 
 void Shutdown() {
     g_ShuttingDown.store(true);
-    std::lock_guard<std::mutex> imguiLock(g_ImGuiMutex);
+    std::lock_guard<std::recursive_mutex> imguiLock(g_ImGuiMutex);
     if (g_Hwnd && g_OrigWndProc) {
         SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OrigWndProc));
         g_OrigWndProc = nullptr;

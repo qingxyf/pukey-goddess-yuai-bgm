@@ -186,7 +186,6 @@ static FnSetBGMPaused   g_Orig_SetBGMPaused = nullptr;
 static FnFadeBGMVolume  g_Orig_FadeBGMVolume = nullptr;
 static FnStopAllBGM     g_Orig_StopAllBGM = nullptr;
 static FnApplySoundVols g_Orig_ApplySoundVolumes = nullptr;
-static FnVoidSelf       g_Orig_SettingDecide = nullptr;
 static FnVoidSelf       g_Orig_SettingResetDefaults = nullptr;
 
 // ============================================================================
@@ -707,48 +706,47 @@ static void __fastcall Hook_StopAllBGM(void* self, float fadeOutTime) {
 
 static void __fastcall Hook_ApplySoundVolumes(void* self, const int32_t* volumes4) {
     g_UserSettingsSub.store(self);
-    TryPreloadPakFontOnGameThread();
+    try {
+        TryPreloadPakFontOnGameThread();
+    } catch (...) {}
     g_Orig_ApplySoundVolumes(self, volumes4);
 
-    if (volumes4) {
-        // Master = [0], BGM = [1], each 0..100 linear (verified in ConvertVolumeIntToLinear 0x144DB1CC0)
-        float master = std::clamp(volumes4[0], 0, 100) * 0.01f;
-        float bgm    = std::clamp(volumes4[1], 0, 100) * 0.01f;
-        g_Player.SetGameVolumeScale(master * bgm);
-    }
-}
-
-static void __fastcall Hook_SettingDecide(void* self) {
-    g_Orig_SettingDecide(self);
-    // Persist settings & sync mute state on confirm
-    ModSettings snap;
-    {
-        std::lock_guard<std::mutex> lock(g_SettingsMutex);
-        snap = g_Settings;
-    }
-    SaveSettingsToIni(snap, g_IniPath);
-    if (g_NeedMuteSyncOnGameThread.exchange(false)) {
-        ApplyTargetSlotOnGameThread(g_ActiveSlot.load(), "SettingDecide", true);
-    }
+    try {
+        if (volumes4) {
+            // Master = [0], BGM = [1], each 0..100 linear (verified in ConvertVolumeIntToLinear 0x144DB1CC0)
+            float master = std::clamp(volumes4[0], 0, 100) * 0.01f;
+            float bgm    = std::clamp(volumes4[1], 0, 100) * 0.01f;
+            g_Player.SetGameVolumeScale(master * bgm);
+        }
+        if (g_NeedMuteSyncOnGameThread.exchange(false)) {
+            ApplyTargetSlotOnGameThread(g_ActiveSlot.load(), "ApplySoundVolumes", true);
+        }
+    } catch (...) {}
 }
 
 static void __fastcall Hook_SettingResetDefaults(void* self) {
-    bool isSoundTab = (g_FnGetCurrentTab && self && g_FnGetCurrentTab(self) == 1);
+    bool isSoundTab = false;
+    try {
+        isSoundTab = (g_FnGetCurrentTab && self && g_FnGetCurrentTab(self) == 1);
+    } catch (...) {}
+
     g_Orig_SettingResetDefaults(self);
 
     if (isSoundTab) {
-        ModSettings snap;
-        {
-            std::lock_guard<std::mutex> lock(g_SettingsMutex);
-            g_Settings.ResetTracksToDefaults();
-            snap = g_Settings;
-        }
-        for (int i = 0; i < kTrackCount; ++i) {
-            g_Player.ReloadSlot(i, L"", snap.tracks[i].resourceId);
-            g_Player.SetSlotVolumeDb(i, snap.tracks[i].volumeDb);
-        }
-        SaveSettingsToIni(snap, g_IniPath);
-        EvaluatePlayerStatus(g_PlayerStatusComp.load(), "ResetDefaults", true);
+        try {
+            ModSettings snap;
+            {
+                std::lock_guard<std::mutex> lock(g_SettingsMutex);
+                g_Settings.ResetTracksToDefaults();
+                snap = g_Settings;
+            }
+            for (int i = 0; i < kTrackCount; ++i) {
+                g_Player.ReloadSlot(i, L"", snap.tracks[i].resourceId);
+                g_Player.SetSlotVolumeDb(i, snap.tracks[i].volumeDb);
+            }
+            SaveSettingsToIni(snap, g_IniPath);
+            EvaluatePlayerStatus(g_PlayerStatusComp.load(), "ResetDefaults", true);
+        } catch (...) {}
     }
 }
 
@@ -870,7 +868,6 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     ok &= installHook("FadeBGMVolume",     GameRVA::AudioSubsystem_FadeBGMVolume,    &Hook_FadeBGMVolume,     reinterpret_cast<void**>(&g_Orig_FadeBGMVolume));
     ok &= installHook("StopAllBGM",        GameRVA::AudioSubsystem_StopAllBGM,       &Hook_StopAllBGM,        reinterpret_cast<void**>(&g_Orig_StopAllBGM));
     ok &= installHook("ApplySoundVolumes", GameRVA::UserSettings_ApplySoundVolumes,  &Hook_ApplySoundVolumes, reinterpret_cast<void**>(&g_Orig_ApplySoundVolumes));
-    ok &= installHook("SettingDecide",     GameRVA::SettingMenu_Decide,              &Hook_SettingDecide,     reinterpret_cast<void**>(&g_Orig_SettingDecide));
     ok &= installHook("SettingResetDef",   GameRVA::SettingMenu_ResetCurrentTab,     &Hook_SettingResetDefaults, reinterpret_cast<void**>(&g_Orig_SettingResetDefaults));
 
     if (ok && MH_EnableHook(MH_ALL_HOOKS) == MH_OK) {
@@ -967,7 +964,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             ShutdownMod();
         } else {
             g_WatchdogRunning.store(false);
+            if (g_WatchdogThread.joinable()) {
+                g_WatchdogThread.detach();
+            }
             g_Player.SetTargetSlot(-1);
+            g_Player.DetachForProcessExit();
         }
     }
     return TRUE;
