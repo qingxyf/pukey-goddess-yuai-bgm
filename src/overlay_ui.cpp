@@ -50,6 +50,7 @@ static std::atomic<bool> g_AnySliderActive{ false };
 
 // Current panel bounds in client pixels (updated every frame in Present)
 static std::mutex g_RectMutex;
+static std::mutex g_ImGuiMutex;
 static float g_PanelX = 0.0f, g_PanelY = 0.0f, g_PanelW = 0.0f, g_PanelH = 0.0f;
 
 // Window & WndProc
@@ -60,6 +61,7 @@ static WNDPROC g_OrigWndProc = nullptr;
 static GfxApi g_Api = GfxApi::None;
 static bool g_ImGuiReady = false;
 static std::vector<uint8_t> g_FontData;
+static ImVector<ImWchar> g_GlyphRanges;
 static ImFont* g_FontMain = nullptr;
 static float g_LastFontPx = 0.0f;
 static std::atomic<bool> g_FontTried{ false };
@@ -149,8 +151,13 @@ static LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
     }
 
     if (g_ImGuiReady && g_VisibleNow.load()) {
-        // Always forward to ImGui so hover/dragging states stay synchronized
-        ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+        // Always forward to ImGui under mutex so WndProc (GameThread) and Present (RHIThread) never race
+        {
+            std::lock_guard<std::mutex> lock(g_ImGuiMutex);
+            if (g_ImGuiReady) {
+                ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+            }
+        }
 
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
             float mx = static_cast<float>(GET_X_LPARAM(lParam));
@@ -178,27 +185,104 @@ static LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
 // ============================================================================
 // Built-in Game Font Loader (MiSans-Demibold.ufont from mounted PAK)
 // ============================================================================
+static bool IsValidSfntBuffer(const uint8_t* p, size_t size) {
+    if (!p || size < 64) return false;
+    auto be16 = [](const uint8_t* b) -> uint16_t { return static_cast<uint16_t>((uint16_t(b[0]) << 8) | b[1]); };
+    auto be32 = [](const uint8_t* b) -> uint32_t {
+        return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+    };
+
+    size_t fontOff = 0;
+    if (p[0] == 't' && p[1] == 't' && p[2] == 'c' && p[3] == 'f') {
+        const uint32_t ver = be32(p + 4);
+        const uint32_t numFonts = be32(p + 8);
+        if ((ver != 0x00010000u && ver != 0x00020000u) || numFonts == 0 || numFonts > 64) return false;
+        fontOff = be32(p + 12);
+        if (fontOff + 16 > size) return false;
+    }
+
+    const uint8_t* f = p + fontOff;
+    const size_t rem = size - fontOff;
+    const bool isSfnt =
+        (f[0] == 0x00 && f[1] == 0x01 && f[2] == 0x00 && f[3] == 0x00) ||
+        (f[0] == 'O'  && f[1] == 'T'  && f[2] == 'T'  && f[3] == 'O')  ||
+        (f[0] == 't'  && f[1] == 'r'  && f[2] == 'u'  && f[3] == 'e')  ||
+        (f[0] == '1'  && f[1] == 0x00 && f[2] == 0x00 && f[3] == 0x00);
+    if (!isSfnt) return false;
+
+    const uint16_t numTables = be16(f + 4);
+    if (numTables < 4 || numTables > 128) return false;
+    if (12u + static_cast<size_t>(numTables) * 16u > rem) return false;
+
+    bool hasCmap = false, hasHead = false, hasHhea = false;
+    for (uint16_t i = 0; i < numTables; ++i) {
+        const uint8_t* rec = f + 12u + static_cast<size_t>(i) * 16u;
+        const uint32_t tOff = be32(rec + 8);
+        const uint32_t tLen = be32(rec + 12);
+        if (static_cast<uint64_t>(tOff) + static_cast<uint64_t>(tLen) > size) return false;
+        if (rec[0] == 'c' && rec[1] == 'm' && rec[2] == 'a' && rec[3] == 'p') hasCmap = true;
+        if (rec[0] == 'h' && rec[1] == 'e' && rec[2] == 'a' && rec[3] == 'd') hasHead = true;
+        if (rec[0] == 'h' && rec[1] == 'h' && rec[2] == 'e' && rec[3] == 'a') hasHhea = true;
+    }
+    return hasCmap && hasHead && hasHhea;
+}
+
+static bool ReadFileBytes(const char* path, std::vector<uint8_t>& out) {
+    out.clear();
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "rb") != 0 || !f) return false;
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    if (sz <= 64 || sz > 64 * 1024 * 1024) {
+        std::fclose(f);
+        return false;
+    }
+    std::fseek(f, 0, SEEK_SET);
+    out.resize(static_cast<size_t>(sz));
+    size_t got = std::fread(out.data(), 1, out.size(), f);
+    std::fclose(f);
+    if (got != out.size()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
 static void LoadBuiltInGameFont(float fontPx) {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
+    g_FontMain = nullptr;
 
     if (!g_FontTried.exchange(true)) {
-        if (g_Cb.loadBuiltInFont && g_Cb.loadBuiltInFont(g_FontData)) {
-            LogOverlay("Loaded built-in MiSans-Demibold.ufont directly from game PAK!");
+        std::vector<uint8_t> pakFont;
+        if (g_Cb.loadBuiltInFont && g_Cb.loadBuiltInFont(pakFont) && IsValidSfntBuffer(pakFont.data(), pakFont.size())) {
+            g_FontData = std::move(pakFont);
+            LogOverlay("Loaded validated built-in MiSans-Demibold.ufont directly from game PAK!");
         } else {
-            LogOverlay("PAK font read unavailable; falling back to Windows Microsoft YaHei Bold.");
+            g_FontData.clear();
+            LogOverlay("PAK font unavailable or invalid SFNT; loading validated Windows Chinese font fallback.");
         }
     }
 
+    // Build compact, fast, crisp Chinese + UI glyph ranges (avoids massive 8K atlas hitch)
+    g_GlyphRanges.clear();
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    builder.AddText("\u670b\u53cb\u7684\u9152\u96e8\u7231\u5492\u672f\u56de\u6218\u6b7b\u706d\u56de\u6e38"
+                    "\u9608\u503c\u5f3a\u5ea6\u66f4\u6362\u5de6\u952e\u53f3\u952e\u9009\u62e9\u672c\u5730\u97f3\u9891"
+                    "\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2\uff1a\u300c\u300d\u300a\u300b");
+    builder.BuildRanges(&g_GlyphRanges);
+
     ImFontConfig cfg{};
-    cfg.OversampleH = 2;
-    cfg.OversampleV = 2;
+    cfg.OversampleH = 1;
+    cfg.OversampleV = 1;
     cfg.PixelSnapH = true;
+    cfg.FontDataOwnedByAtlas = false;
 
-    const ImWchar* ranges = io.Fonts->GetGlyphRangesChineseFull();
+    const ImWchar* ranges = g_GlyphRanges.empty() ? io.Fonts->GetGlyphRangesDefault() : g_GlyphRanges.Data;
 
-    if (!g_FontData.empty()) {
-        cfg.FontDataOwnedByAtlas = false;
+    if (IsValidSfntBuffer(g_FontData.data(), g_FontData.size())) {
         g_FontMain = io.Fonts->AddFontFromMemoryTTF(
             g_FontData.data(),
             static_cast<int>(g_FontData.size()),
@@ -215,9 +299,16 @@ static void LoadBuiltInGameFont(float fontPx) {
             "C:\\Windows\\Fonts\\simhei.ttf"
         };
         for (const char* path : fallbacks) {
-            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
-                cfg.FontDataOwnedByAtlas = true;
-                g_FontMain = io.Fonts->AddFontFromFileTTF(path, fontPx, &cfg, ranges);
+            std::vector<uint8_t> sysFont;
+            if (ReadFileBytes(path, sysFont) && IsValidSfntBuffer(sysFont.data(), sysFont.size())) {
+                g_FontData = std::move(sysFont);
+                g_FontMain = io.Fonts->AddFontFromMemoryTTF(
+                    g_FontData.data(),
+                    static_cast<int>(g_FontData.size()),
+                    fontPx,
+                    &cfg,
+                    ranges
+                );
                 if (g_FontMain) break;
             }
         }
@@ -781,14 +872,20 @@ static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
         LoadBuiltInGameFont(fontPx);
 
         ImGui_ImplWin32_Init(g_Hwnd);
-        ImGui_ImplDX12_Init(
-            g_D3D12Device,
-            static_cast<int>(sd.BufferCount),
-            sd.BufferDesc.Format,
-            g_D3D12SrvHeap,
-            g_D3D12SrvHeap->GetCPUDescriptorHandleForHeapStart(),
-            g_D3D12SrvHeap->GetGPUDescriptorHandleForHeapStart()
-        );
+        ImGui_ImplDX12_InitInfo initInfo{};
+        initInfo.Device = g_D3D12Device;
+        initInfo.CommandQueue = g_D3D12Queue.load();
+        initInfo.NumFramesInFlight = static_cast<int>(sd.BufferCount);
+        initInfo.RTVFormat = sd.BufferDesc.Format;
+        initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        initInfo.SrvDescriptorHeap = g_D3D12SrvHeap;
+        initInfo.LegacySingleSrvCpuDescriptor = g_D3D12SrvHeap->GetCPUDescriptorHandleForHeapStart();
+        initInfo.LegacySingleSrvGpuDescriptor = g_D3D12SrvHeap->GetGPUDescriptorHandleForHeapStart();
+        if (!ImGui_ImplDX12_Init(&initInfo)) {
+            ImGui_ImplWin32_Shutdown();
+            ImGui::DestroyContext();
+            return false;
+        }
 
         g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc)));
         g_ImGuiReady = true;
@@ -854,13 +951,16 @@ static void STDMETHODCALLTYPE Hook_ExecuteCommandLists(ID3D12CommandQueue* queue
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT width, UINT height, DXGI_FORMAT newFormat, UINT flags) {
-    if (g_ImGuiReady) {
-        if (g_Api == GfxApi::D3D12) {
-            ReleaseD3D12BackBuffers();
-        } else if (g_Api == GfxApi::D3D11) {
-            if (g_D3D11Rtv) {
-                g_D3D11Rtv->Release();
-                g_D3D11Rtv = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_ImGuiMutex);
+        if (g_ImGuiReady) {
+            if (g_Api == GfxApi::D3D12) {
+                ReleaseD3D12BackBuffers();
+            } else if (g_Api == GfxApi::D3D11) {
+                if (g_D3D11Rtv) {
+                    g_D3D11Rtv->Release();
+                    g_D3D11Rtv = nullptr;
+                }
             }
         }
     }
@@ -888,6 +988,8 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* swapChain, UINT sy
         g_AnySliderActive.store(false);
         return g_OrigPresent(swapChain, syncInterval, flags);
     }
+
+    std::lock_guard<std::mutex> imguiLock(g_ImGuiMutex);
 
     if (!g_ImGuiReady) {
         if (!InitImGuiForSwapChain(swapChain)) {
@@ -933,7 +1035,10 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* swapChain, UINT sy
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        RenderSoundSettingsRows(fbW, fbH);
+        ImGuiIO& io = ImGui::GetIO();
+        const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
+        const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
+        RenderSoundSettingsRows(drawW, drawH);
 
         ImGui::Render();
 
@@ -976,11 +1081,21 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* swapChain, UINT sy
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
 
-            RenderSoundSettingsRows(fbW, fbH);
+            ImGuiIO& io = ImGui::GetIO();
+            const float drawW = (io.DisplaySize.x > 1.0f) ? io.DisplaySize.x : fbW;
+            const float drawH = (io.DisplaySize.y > 1.0f) ? io.DisplaySize.y : fbH;
+            RenderSoundSettingsRows(drawW, drawH);
 
             ImGui::Render();
+
+            ID3D11RenderTargetView* prevRtv = nullptr;
+            ID3D11DepthStencilView* prevDsv = nullptr;
+            g_D3D11Ctx->OMGetRenderTargets(1, &prevRtv, &prevDsv);
             g_D3D11Ctx->OMSetRenderTargets(1, &g_D3D11Rtv, nullptr);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            g_D3D11Ctx->OMSetRenderTargets(1, &prevRtv, prevDsv);
+            if (prevRtv) prevRtv->Release();
+            if (prevDsv) prevDsv->Release();
         }
     }
 
@@ -1087,6 +1202,7 @@ bool Initialize(const OverlayCallbacks& callbacks) {
 
 void Shutdown() {
     g_ShuttingDown.store(true);
+    std::lock_guard<std::mutex> imguiLock(g_ImGuiMutex);
     if (g_Hwnd && g_OrigWndProc) {
         SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OrigWndProc));
         g_OrigWndProc = nullptr;

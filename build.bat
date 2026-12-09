@@ -33,7 +33,7 @@ ml64 /nologo /c /Fo build\version_proxy.obj src\version_proxy.asm
 if errorlevel 1 exit /b 1
 
 echo [3/6] Building lightweight ASI Loader: build\version.dll...
-cl /nologo /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
+cl /nologo /O2 /DNDEBUG /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
     src\loader_main.cpp ^
     build\version_proxy.obj build\loader_resource.res ^
     /LD /Fe:build\version.dll /Fo:build\ ^
@@ -41,7 +41,7 @@ cl /nologo /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
 if errorlevel 1 exit /b 1
 
 echo [4/6] Compiling MinHook C sources...
-cl /nologo /c /O2 /MT /W3 /I third_party\minhook\include /I third_party\minhook\src ^
+cl /nologo /c /O2 /DNDEBUG /MT /W3 /I third_party\minhook\include /I third_party\minhook\src ^
     third_party\minhook\src\buffer.c ^
     third_party\minhook\src\hook.c ^
     third_party\minhook\src\trampoline.c ^
@@ -50,7 +50,7 @@ cl /nologo /c /O2 /MT /W3 /I third_party\minhook\include /I third_party\minhook\
 if errorlevel 1 exit /b 1
 
 echo [5/6] Compiling Dear ImGui (Win32 + DX11 + DX12)...
-cl /nologo /c /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
+cl /nologo /c /O2 /DNDEBUG /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
     /I third_party\imgui ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^
@@ -63,7 +63,7 @@ cl /nologo /c /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE ^
 if errorlevel 1 exit /b 1
 
 echo [6/6] Building standalone plugin: build\yuai.asi...
-cl /nologo /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /utf-8 ^
+cl /nologo /O2 /DNDEBUG /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /utf-8 ^
     /I third_party\minhook\include ^
     /I third_party\miniaudio ^
     /I third_party\imgui ^
@@ -76,5 +76,5 @@ cl /nologo /O2 /MT /EHsc /std:c++17 /W3 /DUNICODE /D_UNICODE /utf-8 ^
     /link ole32.lib user32.lib advapi32.lib gdi32.lib comdlg32.lib d3d11.lib d3d12.lib dxgi.lib
 if errorlevel 1 exit /b 1
 
-echo === BUILD SUCCESS: build\version.dll + build\yuai.asi (v2.0) ===
+echo === BUILD SUCCESS: build\version.dll + build\yuai.asi (v2.0.1) ===
 endlocal

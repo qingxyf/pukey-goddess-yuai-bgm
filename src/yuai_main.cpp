@@ -146,11 +146,13 @@ namespace Offsets {
     constexpr uintptr_t WidgetSwitcher_SlatePtr           = 0x198;
     constexpr uintptr_t SWidgetSwitcher_ActiveIndex       = 0x1D8;
 
-    // IFileManager / FArchive vtable offsets (verified in 0x1412B0390..0x1412B0630)
+    // IFileManager / FArchive vtable offsets (verified in 0x1412B0150..0x1412B0630)
     constexpr uintptr_t FileManager_CreateFileReaderVtbl  = 0x18;
     constexpr uintptr_t Archive_DestructorVtbl            = 0x00;
     constexpr uintptr_t Archive_TotalSizeVtbl             = 0x30;
     constexpr uintptr_t Archive_SerializeVtbl             = 0x178;
+    constexpr uintptr_t Archive_CloseVtbl                 = 0x200;
+    constexpr uintptr_t Archive_IsErrorByte               = 0x29; // bit 1 (0x02)
 }
 
 static uintptr_t g_Base = 0;
@@ -264,8 +266,54 @@ static bool IsPlayerStatusComponent(void* statusComp) {
     }
 }
 
+static bool IsValidSfntHeaderAt(const uint8_t* p, size_t remain) {
+    if (!p || remain < 16) return false;
+    auto be16 = [](const uint8_t* b) -> uint16_t { return static_cast<uint16_t>((uint16_t(b[0]) << 8) | b[1]); };
+    auto be32 = [](const uint8_t* b) -> uint32_t {
+        return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+    };
+
+    const bool isSfnt =
+        (p[0] == 0x00 && p[1] == 0x01 && p[2] == 0x00 && p[3] == 0x00) ||
+        (p[0] == 'O'  && p[1] == 'T'  && p[2] == 'T'  && p[3] == 'O')  ||
+        (p[0] == 't'  && p[1] == 'r'  && p[2] == 'u'  && p[3] == 'e')  ||
+        (p[0] == '1'  && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00);
+
+    if (isSfnt) {
+        const uint16_t numTables = be16(p + 4);
+        return (numTables >= 4 && numTables <= 128 && remain >= 12u + static_cast<size_t>(numTables) * 16u);
+    }
+
+    if (p[0] == 't' && p[1] == 't' && p[2] == 'c' && p[3] == 'f') {
+        const uint32_t ver = be32(p + 4);
+        const uint32_t numFonts = be32(p + 8);
+        if ((ver == 0x00010000u || ver == 0x00020000u) && numFonts >= 1 && numFonts <= 64 && remain >= 16u) {
+            const uint32_t firstOff = be32(p + 12);
+            return (firstOff < remain && IsValidSfntHeaderAt(p + firstOff, remain - firstOff));
+        }
+    }
+    return false;
+}
+
+static size_t FindSfntOffsetInBuffer(const std::vector<uint8_t>& buf) {
+    if (buf.size() < 64) return std::string::npos;
+    if (IsValidSfntHeaderAt(buf.data(), buf.size())) return 0;
+    const size_t maxScan = std::min<size_t>(buf.size() - 64, 1024);
+    for (size_t off = 1; off <= maxScan; ++off) {
+        if (IsValidSfntHeaderAt(buf.data() + off, buf.size() - off)) {
+            return off;
+        }
+    }
+    return std::string::npos;
+}
+
+static std::mutex g_PakFontCacheMutex;
+static std::vector<uint8_t> g_PakFontCache;
+static std::atomic<bool> g_PakFontAttempted{ false };
+
 // Reads built-in MiSans-Demibold.ufont directly from the game's mounted PAK using UE5's IFileManager
-static bool ReadBuiltInFontFromPak(std::vector<uint8_t>& outBytes) {
+static bool ReadBuiltInFontFromPakInternal(std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
     if (!g_FnGetFileManager) return false;
     __try {
         void* fm = g_FnGetFileManager();
@@ -280,37 +328,92 @@ static bool ReadBuiltInFontFromPak(std::vector<uint8_t>& outBytes) {
         const wchar_t* paths[] = {
             L"../../../PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Gameplay/Font/MiSans-Demibold/MiSans-Demibold.ufont",
             L"../../../PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Gameplay/Font/MiSans/MiSans-Normal.ufont",
+            L"../../../PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Gameplay/Font/MiSansTC-Demibold/MiSansTC-Demibold.ufont",
+            L"../../../Engine/Content/Slate/Fonts/DroidSansFallback.ufont",
         };
 
-        void* ar = nullptr;
         for (const wchar_t* p : paths) {
-            ar = fnCreate(fm, p, 0);
-            if (ar) break;
+            void* ar = fnCreate(fm, p, 0);
+            if (!ar) continue;
+
+            uintptr_t arVtbl = *reinterpret_cast<const uintptr_t*>(ar);
+            using FnTotalSize = int64_t (__fastcall*)(void* self);
+            using FnSerialize = void    (__fastcall*)(void* self, void* buf, int64_t len);
+            using FnCloseAr   = bool    (__fastcall*)(void* self);
+            using FnDeleteAr  = void    (__fastcall*)(void* self, uint32_t flags);
+
+            auto fnSize  = *reinterpret_cast<FnTotalSize*>(arVtbl + Offsets::Archive_TotalSizeVtbl);
+            auto fnSer   = *reinterpret_cast<FnSerialize*>(arVtbl + Offsets::Archive_SerializeVtbl);
+            auto fnClose = *reinterpret_cast<FnCloseAr*>(arVtbl + Offsets::Archive_CloseVtbl);
+            auto fnDel   = *reinterpret_cast<FnDeleteAr*>(arVtbl + Offsets::Archive_DestructorVtbl);
+
+            int64_t sz = fnSize ? fnSize(ar) : 0;
+            bool ok = false;
+            if (sz > 1024 && sz < 64 * 1024 * 1024 && fnSer) {
+                outBytes.assign(static_cast<size_t>(sz) + 16, 0);
+                fnSer(ar, outBytes.data(), sz);
+                const bool isErr = ((*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(ar) + Offsets::Archive_IsErrorByte)) & 0x02) != 0;
+                const bool closedOk = fnClose ? fnClose(ar) : true;
+                outBytes.resize(static_cast<size_t>(sz));
+
+                if (!isErr && closedOk) {
+                    const size_t sfntOff = FindSfntOffsetInBuffer(outBytes);
+                    if (sfntOff != std::string::npos) {
+                        if (sfntOff > 0) {
+                            outBytes.erase(outBytes.begin(), outBytes.begin() + static_cast<ptrdiff_t>(sfntOff));
+                        }
+                        ok = true;
+                        LogMsg("Loaded valid built-in font (%lld bytes, sfntOff=%zu, magic=%02X %02X %02X %02X)",
+                               static_cast<long long>(outBytes.size()), sfntOff,
+                               outBytes[0], outBytes[1], outBytes[2], outBytes[3]);
+                    } else {
+                        LogMsg("PAK font candidate rejected (invalid SFNT magic=%02X %02X %02X %02X, size=%lld)",
+                               outBytes[0], outBytes[1], outBytes[2], outBytes[3], static_cast<long long>(sz));
+                        outBytes.clear();
+                    }
+                } else {
+                    LogMsg("PAK font read failed (isErr=%d, closedOk=%d, size=%lld)",
+                           isErr ? 1 : 0, closedOk ? 1 : 0, static_cast<long long>(sz));
+                    outBytes.clear();
+                }
+            }
+            if (fnDel) fnDel(ar, 1);
+            if (ok) return true;
         }
-        if (!ar) return false;
-
-        uintptr_t arVtbl = *reinterpret_cast<const uintptr_t*>(ar);
-        using FnTotalSize = int64_t (__fastcall*)(void* self);
-        using FnSerialize = void (__fastcall*)(void* self, void* buf, int64_t len);
-        using FnDeleteAr  = void (__fastcall*)(void* self, uint32_t flags);
-
-        auto fnSize = *reinterpret_cast<FnTotalSize*>(arVtbl + Offsets::Archive_TotalSizeVtbl);
-        auto fnSer  = *reinterpret_cast<FnSerialize*>(arVtbl + Offsets::Archive_SerializeVtbl);
-        auto fnDel  = *reinterpret_cast<FnDeleteAr*>(arVtbl + Offsets::Archive_DestructorVtbl);
-
-        int64_t sz = fnSize(ar);
-        bool ok = false;
-        if (sz > 1024 && sz < 64 * 1024 * 1024) {
-            outBytes.resize(static_cast<size_t>(sz));
-            fnSer(ar, outBytes.data(), sz);
-            ok = true;
-        }
-        fnDel(ar, 1);
-        return ok;
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outBytes.clear();
         return false;
     }
+}
+
+static void TryPreloadPakFontOnGameThread() {
+    if (g_PakFontAttempted.exchange(true)) return;
+    std::vector<uint8_t> tmp;
+    if (ReadBuiltInFontFromPakInternal(tmp) && !tmp.empty()) {
+        std::lock_guard<std::mutex> lock(g_PakFontCacheMutex);
+        g_PakFontCache = std::move(tmp);
+    }
+}
+
+static bool ReadBuiltInFontFromPak(std::vector<uint8_t>& outBytes) {
+    {
+        std::lock_guard<std::mutex> lock(g_PakFontCacheMutex);
+        if (!g_PakFontCache.empty()) {
+            outBytes = g_PakFontCache;
+            return true;
+        }
+    }
+    if (!g_PakFontAttempted.exchange(true)) {
+        std::vector<uint8_t> tmp;
+        if (ReadBuiltInFontFromPakInternal(tmp) && !tmp.empty()) {
+            std::lock_guard<std::mutex> lock(g_PakFontCacheMutex);
+            g_PakFontCache = std::move(tmp);
+            outBytes = g_PakFontCache;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Checks whether the game's Sound Settings tab (EBCS_SettingTab::Sound == 1) is currently open
@@ -604,6 +707,7 @@ static void __fastcall Hook_StopAllBGM(void* self, float fadeOutTime) {
 
 static void __fastcall Hook_ApplySoundVolumes(void* self, const int32_t* volumes4) {
     g_UserSettingsSub.store(self);
+    TryPreloadPakFontOnGameThread();
     g_Orig_ApplySoundVolumes(self, volumes4);
 
     if (volumes4) {
