@@ -92,6 +92,7 @@ namespace GameRVA {
     constexpr uintptr_t ABCS_Drinker_Player_StaticClass   = 0x4CE99E0;
 
     // UBCS_DrinkerStatusComponent
+    constexpr uintptr_t DrinkerStatus_ConsumeDrinks       = 0x4DA7670; // Inlines SetCurrentAlcohol & Bust!
     constexpr uintptr_t DrinkerStatus_SetCurrentAlcohol   = 0x4DA8B30;
     constexpr uintptr_t DrinkerStatus_SetAlcoholMax       = 0x4DA8AC0;
     constexpr uintptr_t DrinkerStatus_Bust                = 0x4DA7380;
@@ -160,6 +161,7 @@ static uintptr_t g_Base = 0;
 using FnGetFileManager   = void*   (__fastcall*)();
 using FnWeakGet          = void*   (__fastcall*)(const void* weakPtr);
 using FnStaticClass      = void*   (__fastcall*)(bool bCanCreateCDO);
+using FnConsumeDrinks    = bool    (__fastcall*)(void* self, const void* arg2, void* arg3, bool arg4);
 using FnSetCurrentAlco   = void    (__fastcall*)(void* self, int32_t newVal, bool bBroadcast);
 using FnSetAlcoMax       = void    (__fastcall*)(void* self, int32_t newMax);
 using FnVoidSelf         = void    (__fastcall*)(void* self);
@@ -176,6 +178,7 @@ static FnWeakGet        g_FnWeakGet = nullptr;
 static FnStaticClass    g_FnPlayerStaticClass = nullptr;
 static FnGetCurrentTab  g_FnGetCurrentTab = nullptr;
 
+static FnConsumeDrinks  g_Orig_ConsumeDrinks = nullptr;
 static FnSetCurrentAlco g_Orig_SetCurrentAlcohol = nullptr;
 static FnSetAlcoMax     g_Orig_SetAlcoholMax = nullptr;
 static FnVoidSelf       g_Orig_Bust = nullptr;
@@ -476,10 +479,10 @@ static int SelectMatchingSlot(float remainingPct, bool bBusted, bool inMainGame,
         return -1;
     }
 
-    // Among all enabled tracks whose thresholdPercent >= remainingPct*100, choose the lowest threshold (most urgent tier)
+    // Among all enabled threshold tracks (0..2) whose thresholdPercent >= remainingPct*100, choose the lowest threshold (most urgent tier)
     int bestSlot = -1;
     int bestThreshold = 1000;
-    for (int i = 0; i < kTrackCount; ++i) {
+    for (int i = 0; i < kThresholdTrackCount; ++i) {
         const auto& tr = snap.tracks[i];
         if (!tr.enabled) continue;
         const float threshFrac = static_cast<float>(tr.thresholdPercent) / 100.0f;
@@ -509,7 +512,8 @@ static void ApplyTargetSlotOnGameThread(int newSlot, const char* reason, bool al
     void* sub = g_AudioSubsystem.load();
     if (!sub || !IsUObjectAlive(sub)) return;
 
-    if (newSlot >= 0) {
+    const bool anyCustomPlaying = (newSlot >= 0) || g_Player.IsDeathTrackActive();
+    if (anyCustomPlaying) {
         if (snap.muteGameBgm) {
             g_GameBgmMutedByMod.store(true);
             CallGameFadeBGMVolumeOnGameThread(sub, 0.0f, snap.fadeOutSeconds);
@@ -518,6 +522,43 @@ static void ApplyTargetSlotOnGameThread(int newSlot, const char* reason, bool al
         float restoreVol = g_SavedGameBgmVolume.load();
         if (restoreVol <= 0.01f) restoreVol = 1.0f;
         CallGameFadeBGMVolumeOnGameThread(sub, restoreVol, snap.fadeInSeconds);
+    }
+}
+
+static void TriggerDeathBgm(const char* trigger, bool onGameThread) {
+    ModSettings snap;
+    {
+        std::lock_guard<std::mutex> lock(g_SettingsMutex);
+        snap = g_Settings;
+    }
+
+    g_ActiveSlot.store(-1);
+    g_Player.SetTargetSlot(-1);
+
+    const auto& deathCfg = snap.tracks[kDeathTrackIndex];
+    if (deathCfg.enabled) {
+        const float durSec = static_cast<float>(std::clamp(deathCfg.thresholdPercent, 5, 60));
+        LogMsg("[%s] Player died/busted -> starting Death BGM for %.0fs", trigger, durSec);
+        g_Player.TriggerDeathTrack(durSec);
+
+        if (snap.muteGameBgm) {
+            g_GameBgmMutedByMod.store(true);
+            if (onGameThread) {
+                void* sub = g_AudioSubsystem.load();
+                if (sub && IsUObjectAlive(sub)) {
+                    CallGameFadeBGMVolumeOnGameThread(sub, 0.0f, 0.35f);
+                }
+            } else {
+                g_NeedMuteSyncOnGameThread.store(true);
+            }
+        }
+    } else {
+        g_Player.CancelDeathTrack();
+        if (onGameThread) {
+            ApplyTargetSlotOnGameThread(-1, trigger, true);
+        } else {
+            g_NeedMuteSyncOnGameThread.store(true);
+        }
     }
 }
 
@@ -533,6 +574,11 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
         cur = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholCurrent);
         maxVal = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholMax);
         haveComp = (maxVal > 0);
+    }
+
+    if (bBusted && g_Player.IsDeathTrackActive()) {
+        // Death BGM is already playing; do not override it
+        return;
     }
 
     int newSlot = -1;
@@ -566,6 +612,33 @@ static void ReevaluateFromUiThread() {
 // ============================================================================
 // 5. Game Function Hooks
 // ============================================================================
+static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* arg3, bool arg4) {
+    bool isPlayer = false;
+    bool wasBusted = false;
+    try {
+        isPlayer = IsPlayerStatusComponent(self);
+        if (isPlayer && self) {
+            wasBusted = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(self) + Offsets::Status_bBusted)) != 0;
+        }
+    } catch (...) {}
+
+    bool ret = g_Orig_ConsumeDrinks(self, arg2, arg3, arg4);
+
+    if (isPlayer) {
+        try {
+            g_PlayerStatusComp.store(self);
+            g_InMainGame.store(true);
+            bool nowBusted = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(self) + Offsets::Status_bBusted)) != 0;
+            if (!wasBusted && nowBusted) {
+                TriggerDeathBgm("ConsumeDrinksBust", true);
+            } else {
+                EvaluatePlayerStatus(self, "ConsumeDrinks", true);
+            }
+        } catch (...) {}
+    }
+    return ret;
+}
+
 static void __fastcall Hook_SetCurrentAlcohol(void* self, int32_t newVal, bool bBroadcast) {
     g_Orig_SetCurrentAlcohol(self, newVal, bBroadcast);
     if (IsPlayerStatusComponent(self)) {
@@ -586,7 +659,7 @@ static void __fastcall Hook_Bust(void* self) {
     g_Orig_Bust(self);
     if (IsPlayerStatusComponent(self)) {
         g_PlayerStatusComp.store(self);
-        ApplyTargetSlotOnGameThread(-1, "PlayerBusted", true);
+        TriggerDeathBgm("PlayerBusted", true);
     }
 }
 
@@ -594,6 +667,7 @@ static void __fastcall Hook_Reset(void* self) {
     g_Orig_Reset(self);
     if (IsPlayerStatusComponent(self)) {
         g_PlayerStatusComp.store(self);
+        g_Player.CancelDeathTrack();
         if (g_InMainGame.load()) {
             EvaluatePlayerStatus(self, "PlayerResetInBattle", true);
         } else {
@@ -625,6 +699,12 @@ static void __fastcall Hook_RefreshBGM(void* self) {
     g_InMainGame.store(mainGameActive);
     g_Orig_RefreshBGM(self);
 
+    // Keep Death BGM playing uninterrupted through death / settlement transitions
+    if (g_Player.IsDeathTrackActive()) {
+        ApplyTargetSlotOnGameThread(-1, "RefreshBGM_DuringDeath", false);
+        return;
+    }
+
     if (!mainGameActive) {
         ApplyTargetSlotOnGameThread(-1, searchActive ? "SearchMode" : "NotMainGame", true);
     } else {
@@ -636,18 +716,18 @@ static void __fastcall Hook_SetBGM(void* self, uint8_t layer, void* sound, const
     g_AudioSubsystem.store(self);
     g_Orig_SetBGM(self, layer, sound, params, requester);
 
-    const int curSlot = g_ActiveSlot.load();
+    const bool anyCustomPlaying = (g_ActiveSlot.load() >= 0) || g_Player.IsDeathTrackActive();
     bool mute = true;
     {
         std::lock_guard<std::mutex> lock(g_SettingsMutex);
         mute = g_Settings.muteGameBgm;
     }
 
-    if (curSlot < 0 && g_GameBgmMutedByMod.exchange(false)) {
+    if (!anyCustomPlaying && g_GameBgmMutedByMod.exchange(false)) {
         float restoreVol = g_SavedGameBgmVolume.load();
         if (restoreVol <= 0.01f) restoreVol = 1.0f;
         CallGameFadeBGMVolumeOnGameThread(self, restoreVol, 0.25f);
-    } else if (curSlot >= 0 && mute) {
+    } else if (anyCustomPlaying && mute) {
         g_GameBgmMutedByMod.store(true);
         CallGameFadeBGMVolumeOnGameThread(self, 0.0f, 0.05f);
     }
@@ -666,7 +746,7 @@ static void __fastcall Hook_SetBGMPaused(void* self, bool bPaused) {
         g_Player.SetPaused(bPaused);
     }
 
-    // Sync pending game-BGM mute/unmute requested from UI thread when unpausing
+    // Sync pending game-BGM mute/unmute requested from UI/watchdog thread when unpausing
     if (!bPaused && g_NeedMuteSyncOnGameThread.exchange(false)) {
         ApplyTargetSlotOnGameThread(g_ActiveSlot.load(), "UiMuteSync", true);
     }
@@ -686,7 +766,7 @@ static void __fastcall Hook_FadeBGMVolume(void* self, float targetVolume, float 
         std::lock_guard<std::mutex> lock(g_SettingsMutex);
         mute = g_Settings.muteGameBgm;
     }
-    if (g_ActiveSlot.load() >= 0 && mute) {
+    if ((g_ActiveSlot.load() >= 0 || g_Player.IsDeathTrackActive()) && mute) {
         return;
     }
     g_Orig_FadeBGMVolume(self, targetVolume, duration, requester);
@@ -694,6 +774,11 @@ static void __fastcall Hook_FadeBGMVolume(void* self, float targetVolume, float 
 
 static void __fastcall Hook_StopAllBGM(void* self, float fadeOutTime) {
     g_AudioSubsystem.store(self);
+    if (g_Player.IsDeathTrackActive()) {
+        // Do not cut short the 18s Death BGM when game stops battle BGM on Game Over
+        g_Orig_StopAllBGM(self, fadeOutTime);
+        return;
+    }
     if (g_ActiveSlot.load() >= 0 || g_GameBgmMutedByMod.load()) {
         ApplyTargetSlotOnGameThread(-1, "StopAllBGM", false);
         g_GameBgmMutedByMod.store(false);
@@ -751,25 +836,73 @@ static void __fastcall Hook_SettingResetDefaults(void* self) {
 }
 
 // ============================================================================
-// 6. Watchdog Thread
+// 6. Watchdog Thread (Object Liveness + Out-of-Band Alcohol & Death Sync)
 // ============================================================================
+static bool ReadPlayerStatusSnapshotSafe(void* comp, int32_t& outCur, int32_t& outMax, bool& outBusted) {
+    if (!comp || !IsUObjectAlive(comp)) return false;
+    __try {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(comp);
+        outBusted = (*reinterpret_cast<const uint8_t*>(base + Offsets::Status_bBusted)) != 0;
+        outCur    = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholCurrent);
+        outMax    = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholMax);
+        return (outMax > 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static void WatchdogLoop() {
+    int32_t lastCur = -1;
+    int32_t lastMax = -1;
+    bool lastBusted = false;
+    bool wasDeathActive = false;
+
     while (g_WatchdogRunning.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (g_ActiveSlot.load() < 0) continue;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        const bool nowDeathActive = g_Player.IsDeathTrackActive();
+        if (wasDeathActive && !nowDeathActive) {
+            // 18s Death BGM finished -> request restoring game BGM
+            g_NeedMuteSyncOnGameThread.store(true);
+        }
+        wasDeathActive = nowDeathActive;
 
         void* comp = g_PlayerStatusComp.load();
         void* dir  = g_AudioDirector.load();
 
-        const bool compAlive = (comp == nullptr) || IsUObjectAlive(comp);
+        const bool compAlive = (comp != nullptr) && IsUObjectAlive(comp);
         const bool dirAlive  = (dir == nullptr) || IsUObjectAlive(dir);
 
-        if (!compAlive || !dirAlive) {
+        if ((comp != nullptr && !compAlive) || !dirAlive) {
             g_InMainGame.store(false);
             g_ActiveSlot.store(-1);
             g_Player.SetTargetSlot(-1);
             g_PlayerStatusComp.store(nullptr);
             g_AudioDirector.store(nullptr);
+            lastCur = -1;
+            lastMax = -1;
+            lastBusted = false;
+            continue;
+        }
+
+        // Safety net: catch any out-of-band alcohol/bust change that bypassed hooked setters
+        if (compAlive) {
+            int32_t cur = 0, maxVal = 0;
+            bool busted = false;
+            if (ReadPlayerStatusSnapshotSafe(comp, cur, maxVal, busted)) {
+                if (cur != lastCur || maxVal != lastMax || busted != lastBusted) {
+                    const bool newlyBusted = (!lastBusted && busted);
+                    lastCur = cur;
+                    lastMax = maxVal;
+                    lastBusted = busted;
+
+                    if (newlyBusted && !g_Player.IsDeathTrackActive()) {
+                        TriggerDeathBgm("WatchdogBust", false);
+                    } else if (!busted && !g_Player.IsDeathTrackActive()) {
+                        EvaluatePlayerStatus(comp, "WatchdogSync", false);
+                    }
+                }
+            }
         }
     }
 }
@@ -810,19 +943,21 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         LoadSettingsFromIni(g_Settings, g_IniPath);
     }
 
-    LogMsg("=== yuai.asi v2.0 Starting ===");
+    LogMsg("=== yuai.asi v2.2.0 Starting ===");
 
     g_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_Base) return 0;
 
     // Verify binary prologues safely before hooking
-    const uint8_t expectSetBGM[]  = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
-    const uint8_t expectBust[]    = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
-    const uint8_t expectFadeVol[] = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x57, 0x41, 0x54 };
-    const uint8_t expectAppVol[]  = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
+    const uint8_t expectSetBGM[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
+    const uint8_t expectBust[]     = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
+    const uint8_t expectConsume[]  = { 0x44, 0x88, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18 };
+    const uint8_t expectFadeVol[]  = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x57, 0x41, 0x54 };
+    const uint8_t expectAppVol[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
 
     if (!VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_SetBGM, expectSetBGM, sizeof(expectSetBGM)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_Bust, expectBust, sizeof(expectBust)) ||
+        !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_ConsumeDrinks, expectConsume, sizeof(expectConsume)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_FadeBGMVolume, expectFadeVol, sizeof(expectFadeVol)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::UserSettings_ApplySoundVolumes, expectAppVol, sizeof(expectAppVol))) {
         LogMsg("ERROR: Binary prologue mismatch! Game may have updated; aborting hooks safely.");
@@ -858,6 +993,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     };
 
     bool ok = true;
+    ok &= installHook("ConsumeDrinks",     GameRVA::DrinkerStatus_ConsumeDrinks,     &Hook_ConsumeDrinks,     reinterpret_cast<void**>(&g_Orig_ConsumeDrinks));
     ok &= installHook("SetCurrentAlcohol", GameRVA::DrinkerStatus_SetCurrentAlcohol, &Hook_SetCurrentAlcohol, reinterpret_cast<void**>(&g_Orig_SetCurrentAlcohol));
     ok &= installHook("SetAlcoholMax",     GameRVA::DrinkerStatus_SetAlcoholMax,     &Hook_SetAlcoholMax,     reinterpret_cast<void**>(&g_Orig_SetAlcoholMax));
     ok &= installHook("Bust",              GameRVA::DrinkerStatus_Bust,              &Hook_Bust,              reinterpret_cast<void**>(&g_Orig_Bust));
@@ -901,11 +1037,17 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         ModSettings snap;
         {
             std::lock_guard<std::mutex> lock(g_SettingsMutex);
-            g_Settings.tracks[slotIdx].thresholdPercent = std::clamp(newThresh, 5, 100);
+            if (slotIdx == kDeathTrackIndex) {
+                g_Settings.tracks[slotIdx].thresholdPercent = std::clamp(newThresh, 5, 60);
+            } else {
+                g_Settings.tracks[slotIdx].thresholdPercent = std::clamp(newThresh, 5, 100);
+            }
             snap = g_Settings;
         }
         SaveSettingsToIni(snap, g_IniPath);
-        ReevaluateFromUiThread();
+        if (slotIdx != kDeathTrackIndex) {
+            ReevaluateFromUiThread();
+        }
     };
     cb.onTrackVolumeDbChanged = [](int slotIdx, float newDb) {
         if (slotIdx < 0 || slotIdx >= kTrackCount) return;
@@ -927,7 +1069,14 @@ static DWORD WINAPI ModInitThread(LPVOID) {
             snap = g_Settings;
         }
         SaveSettingsToIni(snap, g_IniPath);
-        ReevaluateFromUiThread();
+        if (slotIdx == kDeathTrackIndex) {
+            if (!newEnabled) {
+                g_Player.CancelDeathTrack();
+                g_NeedMuteSyncOnGameThread.store(true);
+            }
+        } else {
+            ReevaluateFromUiThread();
+        }
     };
     cb.logInfo = [](const char* msg) { LogMsg("[Overlay] %s", msg); };
 

@@ -348,8 +348,19 @@ void MultiTrackBgmPlayer::SetFadeDurations(float fadeInSec, float fadeOutSec) {
 }
 
 void MultiTrackBgmPlayer::SetTargetSlot(int slotIdx) {
-    if (slotIdx < -1 || slotIdx >= kTrackCount) slotIdx = -1;
+    if (slotIdx < -1 || slotIdx >= kThresholdTrackCount) slotIdx = -1;
     m_TargetSlot.store(slotIdx);
+}
+
+void MultiTrackBgmPlayer::TriggerDeathTrack(float durationSec) {
+    m_DeathDurationSec.store(std::clamp(durationSec, 2.0f, 120.0f));
+    m_DeathRestartPending.store(true);
+    m_DeathActive.store(true);
+}
+
+void MultiTrackBgmPlayer::CancelDeathTrack() {
+    m_DeathActive.store(false);
+    m_DeathRestartPending.store(false);
 }
 
 void MultiTrackBgmPlayer::SetPaused(bool paused) {
@@ -391,11 +402,30 @@ void MultiTrackBgmPlayer::WorkerLoop() {
         std::lock_guard<std::mutex> lock(m_Mutex);
         if (!m_Impl || !m_Impl->engineInit) continue;
 
-        const int targetSlot = m_TargetSlot.load();
         const bool wantPaused = m_Paused.load();
         const float fadeInSec = m_FadeInSec.load();
         const float fadeOutSec = m_FadeOutSec.load();
         const float gameScale = m_GameVolumeScale.load();
+
+        // Handle fresh death track trigger (seek to trimmed start & reset timer)
+        if (m_DeathRestartPending.exchange(false)) {
+            m_DeathElapsed = 0.0f;
+            TrackRuntime& dSlot = m_Impl->slots[kDeathTrackIndex];
+            if (dSlot.soundInit) {
+                ma_sound_stop(&dSlot.sound);
+                ma_sound_seek_to_pcm_frame(&dSlot.sound, dSlot.startFrame);
+                dSlot.currentGain = 0.0f;
+                ma_sound_set_volume(&dSlot.sound, 0.0f);
+                ma_sound_start(&dSlot.sound);
+                dSlot.isPlaying = true;
+                dSlot.wasPaused = false;
+            } else {
+                m_DeathActive.store(false);
+            }
+        }
+
+        const bool deathActive = m_DeathActive.load();
+        const int effectiveTarget = deathActive ? kDeathTrackIndex : m_TargetSlot.load();
 
         for (int i = 0; i < kTrackCount; ++i) {
             TrackRuntime& slot = m_Impl->slots[i];
@@ -416,9 +446,44 @@ void MultiTrackBgmPlayer::WorkerLoop() {
             }
 
             const float maxVol = m_SlotLinearVol[i].load() * gameScale;
-            const bool wantActive = (i == targetSlot);
+            const bool wantActive = (i == effectiveTarget);
 
-            if (wantActive) {
+            if (i == kDeathTrackIndex && deathActive) {
+                if (!slot.isPlaying) {
+                    ma_sound_seek_to_pcm_frame(&slot.sound, slot.startFrame);
+                    slot.currentGain = 0.0f;
+                    ma_sound_set_volume(&slot.sound, 0.0f);
+                    ma_sound_start(&slot.sound);
+                    slot.isPlaying = true;
+                    slot.wasPaused = false;
+                    m_DeathElapsed = 0.0f;
+                }
+
+                m_DeathElapsed += dt;
+                const float dur = m_DeathDurationSec.load();
+                const float deathFadeIn = 0.45f;
+                const float deathFadeOut = std::min(1.5f, dur * 0.25f);
+                const float remain = dur - m_DeathElapsed;
+
+                if (remain <= 0.0f) {
+                    ma_sound_stop(&slot.sound);
+                    ma_sound_seek_to_pcm_frame(&slot.sound, slot.startFrame);
+                    slot.currentGain = 0.0f;
+                    slot.isPlaying = false;
+                    slot.wasPaused = false;
+                    m_DeathActive.store(false);
+                } else {
+                    float env = 1.0f;
+                    if (m_DeathElapsed < deathFadeIn) {
+                        env = std::clamp(m_DeathElapsed / deathFadeIn, 0.0f, 1.0f);
+                    }
+                    if (remain < deathFadeOut) {
+                        env = std::min(env, std::clamp(remain / deathFadeOut, 0.0f, 1.0f));
+                    }
+                    slot.currentGain = env;
+                    ma_sound_set_volume(&slot.sound, slot.currentGain * maxVol);
+                }
+            } else if (wantActive) {
                 if (!slot.isPlaying) {
                     ma_sound_seek_to_pcm_frame(&slot.sound, slot.startFrame);
                     slot.currentGain = 0.0f;
@@ -433,8 +498,10 @@ void MultiTrackBgmPlayer::WorkerLoop() {
                 ma_sound_set_volume(&slot.sound, slot.currentGain * maxVol);
             } else {
                 if (slot.isPlaying) {
+                    // Fade out normal BGM faster when Death BGM takes over
+                    const float effFadeOut = (deathActive && i != kDeathTrackIndex) ? 0.40f : fadeOutSec;
                     if (slot.currentGain > 0.0f) {
-                        slot.currentGain = std::max(0.0f, slot.currentGain - dt / fadeOutSec);
+                        slot.currentGain = std::max(0.0f, slot.currentGain - dt / effFadeOut);
                         ma_sound_set_volume(&slot.sound, slot.currentGain * maxVol);
                     }
                     if (slot.currentGain <= 0.0001f) {

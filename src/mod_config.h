@@ -11,13 +11,15 @@
 
 #include "resource.h"
 
-static constexpr int kTrackCount = 3;
+static constexpr int kThresholdTrackCount = 3;
+static constexpr int kDeathTrackIndex     = 3;
+static constexpr int kTrackCount          = 4;
 
 struct TrackSlotConfig {
     int resourceId = IDR_BGM_FULL;
     std::wstring defaultDisplayName;
     std::wstring customFilePath; // Empty = use embedded resource
-    int thresholdPercent = 100;  // 5 .. 100
+    int thresholdPercent = 100;  // For slots 0..2: 5..100%; for slot 3 (death): duration in seconds (5..60)
     float volumeDb = -5.0f;      // -24.0 .. +6.0
     bool enabled = true;
 };
@@ -52,6 +54,13 @@ struct ModSettings {
         tracks[2].thresholdPercent = 30;
         tracks[2].volumeDb = -5.0f;
         tracks[2].enabled = true;
+
+        tracks[kDeathTrackIndex].resourceId = IDR_BGM_DEATH;
+        tracks[kDeathTrackIndex].defaultDisplayName = L"\u5173\u7fbd\u4e4b\u6b4c"; // 关羽之歌
+        tracks[kDeathTrackIndex].customFilePath.clear();
+        tracks[kDeathTrackIndex].thresholdPercent = 18; // 18 seconds after death
+        tracks[kDeathTrackIndex].volumeDb = -5.0f;
+        tracks[kDeathTrackIndex].enabled = true;
     }
 
     ModSettings() {
@@ -116,7 +125,7 @@ inline void LoadSettingsFromIni(ModSettings& s, const std::wstring& iniPath) {
     s.syncGamePause = GetPrivateProfileIntW(L"General", L"SyncGamePause", 1, iniPath.c_str()) != 0;
     s.enableLog = GetPrivateProfileIntW(L"General", L"EnableLog", 0, iniPath.c_str()) != 0;
 
-    for (int i = 0; i < kTrackCount; ++i) {
+    for (int i = 0; i < kThresholdTrackCount; ++i) {
         wchar_t sec[32]{};
         std::swprintf(sec, 32, L"Track%d", i + 1);
 
@@ -129,6 +138,18 @@ inline void LoadSettingsFromIni(ModSettings& s, const std::wstring& iniPath) {
             GetPrivateProfileIntW(sec, L"ThresholdPercent", defThresh, iniPath.c_str()), 5, 100);
         s.tracks[i].volumeDb = std::clamp(ReadIniFloatSafe(sec, L"VolumeDb", -5.0f, iniPath), -24.0f, 6.0f);
         s.tracks[i].enabled = GetPrivateProfileIntW(sec, L"Enabled", 1, iniPath.c_str()) != 0;
+    }
+
+    // Death track (slot 3) stored in [DeathTrack] for clean backwards compatibility
+    {
+        auto& dt = s.tracks[kDeathTrackIndex];
+        wchar_t fileBuf[MAX_PATH]{};
+        GetPrivateProfileStringW(L"DeathTrack", L"File", L"", fileBuf, MAX_PATH, iniPath.c_str());
+        dt.customFilePath = fileBuf;
+        dt.thresholdPercent = std::clamp<int>(
+            GetPrivateProfileIntW(L"DeathTrack", L"DurationSeconds", 18, iniPath.c_str()), 5, 60);
+        dt.volumeDb = std::clamp(ReadIniFloatSafe(L"DeathTrack", L"VolumeDb", -5.0f, iniPath), -24.0f, 6.0f);
+        dt.enabled = GetPrivateProfileIntW(L"DeathTrack", L"Enabled", 1, iniPath.c_str()) != 0;
     }
 }
 
@@ -153,12 +174,20 @@ inline void SaveSettingsToIni(const ModSettings& s, const std::wstring& iniPath)
     writeInt(L"General", L"SyncGamePause", s.syncGamePause ? 1 : 0);
     writeInt(L"General", L"EnableLog", s.enableLog ? 1 : 0);
 
-    for (int i = 0; i < kTrackCount; ++i) {
+    for (int i = 0; i < kThresholdTrackCount; ++i) {
         wchar_t sec[32]{};
         std::swprintf(sec, 32, L"Track%d", i + 1);
         WritePrivateProfileStringW(sec, L"File", s.tracks[i].customFilePath.c_str(), iniPath.c_str());
         writeInt(sec, L"ThresholdPercent", s.tracks[i].thresholdPercent);
         writeFloat(sec, L"VolumeDb", s.tracks[i].volumeDb);
         writeInt(sec, L"Enabled", s.tracks[i].enabled ? 1 : 0);
+    }
+
+    {
+        const auto& dt = s.tracks[kDeathTrackIndex];
+        WritePrivateProfileStringW(L"DeathTrack", L"File", dt.customFilePath.c_str(), iniPath.c_str());
+        writeInt(L"DeathTrack", L"DurationSeconds", dt.thresholdPercent);
+        writeFloat(L"DeathTrack", L"VolumeDb", dt.volumeDb);
+        writeInt(L"DeathTrack", L"Enabled", dt.enabled ? 1 : 0);
     }
 }

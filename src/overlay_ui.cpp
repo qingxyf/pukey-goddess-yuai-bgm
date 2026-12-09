@@ -315,6 +315,7 @@ static void LoadBuiltInGameFont(float fontPx) {
     builder.AddRanges(io.Fonts->GetGlyphRangesDefault());
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
     builder.AddText("\u670b\u53cb\u7684\u9152\u96e8\u7231\u5492\u672f\u56de\u6218\u6b7b\u706d\u56de\u6e38"
+                    "\u5173\u7fbd\u4e4b\u6b4c\u6b7b\u4ea1\u65f6\u957f\u79d2"
                     "\u9608\u503c\u5f3a\u5ea6\u66f4\u6362\u9009\u66f2\u4e0a\u4f20\u8fd8\u539f"
                     "\u5de6\u952e\u53f3\u952e\u9009\u62e9\u672c\u5730\u97f3\u9891"
                     "\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2\uff1a\u300c\u300d\u300a\u300b");
@@ -524,8 +525,8 @@ static float ComputeTargetFontPx(HWND hwnd, UINT fallbackH) {
     if (hwnd && GetClientRect(hwnd, &rc) && (rc.bottom - rc.top) > 100) {
         h = static_cast<float>(rc.bottom - rc.top);
     }
-    // Native row label cap-height is ~0.0203 * H => TTF em size ~0.0295 * H
-    return std::clamp(h * 0.0295f, 18.0f, 52.0f);
+    // Crisp native-proportioned font size for 4 rows fitting cleanly between 背景音乐 and 确定
+    return std::clamp(h * 0.0265f, 16.0f, 46.0f);
 }
 
 static bool DrawActionPillButton(ImDrawList* dl, const char* id, ImVec2 pos, ImVec2 size, const char* label, bool accent, float scale) {
@@ -553,13 +554,13 @@ static bool DrawActionPillButton(ImDrawList* dl, const char* id, ImVec2 pos, ImV
 }
 
 static void RenderSoundSettingsRows(float drawW, float drawH) {
-    // Align directly to Unreal Engine's Sound Settings panel (measured from full viewport):
+    // Align directly to Unreal Engine's Sound Settings panel (4 rows: 3 threshold BGM + 1 death BGM):
     //   Left edge matches 总音量/背景音乐 (0.079), Right edge matches 音效/语音 (0.921)
-    //   Top starts cleanly below 背景音乐 (0.553), Bottom stays cleanly above 确定 (0.737)
+    //   Top starts cleanly below 背景音乐 (0.553), Bottom stays cleanly above 确定 (0.7375)
     const float panelX = drawW * 0.079f;
     const float panelW = drawW * 0.842f;
-    const float panelY = drawH * 0.574f;
-    const float panelH = drawH * 0.148f;
+    const float panelY = drawH * 0.563f;
+    const float panelH = drawH * 0.165f;
     const float scale  = drawH / 1080.0f;
 
     {
@@ -592,8 +593,8 @@ static void RenderSoundSettingsRows(float drawW, float drawH) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ModSettings cur = g_Cb.getSettings ? g_Cb.getSettings() : ModSettings{};
 
-        const float rowGap = std::max(5.0f, panelH * 0.068f);
-        const float rowH   = (panelH - rowGap * 2.0f) / 3.0f;
+        const float rowGap = std::max(4.0f, panelH * 0.036f);
+        const float rowH   = (panelH - rowGap * static_cast<float>(kTrackCount - 1)) / static_cast<float>(kTrackCount);
         const float padX   = 14.0f * scale;
         const float fontH  = ImGui::GetTextLineHeight();
 
@@ -712,19 +713,24 @@ static void RenderSoundSettingsRows(float drawW, float drawH) {
                 1.0f
             );
 
-            // ---- Column 2: Threshold Percent (5% .. 100%) ----
+            // ---- Column 2: Threshold Percent (5% .. 100%) OR Death Duration (5s .. 60s) ----
             {
+                const bool isDeathRow = (i == kDeathTrackIndex);
                 const float cx = rx + colNameW + padX * 0.75f;
-                const char* lbl = "\u9608\u503c"; // 阈值
-                dl->AddText(ImVec2(cx, textY), labelCol, lbl);
+                const char* lbl = isDeathRow ? "\u6b7b\u4ea1" : "\u9608\u503c"; // 死亡 / 阈值
+                dl->AddText(ImVec2(cx, textY), isDeathRow ? IM_COL32(255, 130, 165, 250) : labelCol, lbl);
                 const float lblW = ImGui::CalcTextSize(lbl).x;
 
                 char valBuf[32]{};
-                std::snprintf(valBuf, sizeof(valBuf), "%d%%", tr.thresholdPercent);
+                if (isDeathRow) {
+                    std::snprintf(valBuf, sizeof(valBuf), "%ds", tr.thresholdPercent);
+                } else {
+                    std::snprintf(valBuf, sizeof(valBuf), "%d%%", tr.thresholdPercent);
+                }
                 const float valX = cx + lblW + 8.0f * scale;
                 dl->AddText(ImVec2(valX, textY), textCol, valBuf);
 
-                const float arrowSz    = std::max(12.0f, rowH * 0.44f);
+                const float arrowSz    = std::max(11.0f, rowH * 0.44f);
                 const float leftArrowX = valX + maxPctW + 10.0f * scale + arrowSz * 0.5f;
                 const float rightArrowX = rx + colNameW + colThreshW - padX * 0.75f - arrowSz * 0.5f;
                 const float sliderX    = leftArrowX + arrowSz * 0.85f;
@@ -736,29 +742,33 @@ static void RenderSoundSettingsRows(float drawW, float drawH) {
                 std::snprintf(idR, sizeof(idR), "##ThR_%d", i);
                 std::snprintf(idS, sizeof(idS), "##ThS_%d", i);
 
-                int newTh = tr.thresholdPercent;
+                const int minVal = 5;
+                const int maxVal = isDeathRow ? 60 : 100;
+                const int step   = isDeathRow ? 1 : 5;
+
+                int newVal = tr.thresholdPercent;
                 bool changed = false;
 
                 if (DrawArrowButton(dl, idL, ImVec2(leftArrowX, midY), arrowSz, false, rowHovered)) {
-                    newTh = std::clamp(newTh - 5, 5, 100);
-                    changed = (newTh != tr.thresholdPercent);
+                    newVal = std::clamp(newVal - step, minVal, maxVal);
+                    changed = (newVal != tr.thresholdPercent);
                 }
 
-                float norm = static_cast<float>(tr.thresholdPercent - 5) / 95.0f;
+                float norm = static_cast<float>(tr.thresholdPercent - minVal) / static_cast<float>(maxVal - minVal);
                 bool slActive = false;
                 if (DrawGameStyleSlider(dl, idS, ImVec2(sliderX, ry + rowH * 0.16f), sliderW, rowH * 0.68f, norm, slActive)) {
-                    newTh = std::clamp(static_cast<int>(std::lround(5.0f + norm * 95.0f)), 5, 100);
-                    changed = (newTh != tr.thresholdPercent);
+                    newVal = std::clamp(static_cast<int>(std::lround(static_cast<float>(minVal) + norm * static_cast<float>(maxVal - minVal))), minVal, maxVal);
+                    changed = (newVal != tr.thresholdPercent);
                 }
                 if (slActive) anySliderNow = true;
 
                 if (DrawArrowButton(dl, idR, ImVec2(rightArrowX, midY), arrowSz, true, rowHovered)) {
-                    newTh = std::clamp(newTh + 5, 5, 100);
-                    changed = (newTh != tr.thresholdPercent);
+                    newVal = std::clamp(newVal + step, minVal, maxVal);
+                    changed = (newVal != tr.thresholdPercent);
                 }
 
                 if (changed && g_Cb.onTrackThresholdChanged) {
-                    g_Cb.onTrackThresholdChanged(i, newTh);
+                    g_Cb.onTrackThresholdChanged(i, newVal);
                 }
             }
 

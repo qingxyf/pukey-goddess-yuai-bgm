@@ -25,9 +25,14 @@ public:
     void SetGameVolumeScale(float scale);
     void SetFadeDurations(float fadeInSec, float fadeOutSec);
 
-    // Target active slot: -1 = none (fade out all), 0..2 = crossfade to slot
+    // Target active slot: -1 = none (fade out all), 0..2 = crossfade to threshold slot
     void SetTargetSlot(int slotIdx);
     int  GetTargetSlot() const { return m_TargetSlot.load(); }
+
+    // Timed one-shot Death BGM (slot 3): plays for durationSec with smooth fade-in/out then auto-stops
+    void TriggerDeathTrack(float durationSec);
+    void CancelDeathTrack();
+    bool IsDeathTrackActive() const { return m_DeathActive.load(); }
 
     void SetPaused(bool paused);
 
@@ -43,6 +48,10 @@ private:
     std::atomic<bool>  m_Running{ false };
     std::atomic<bool>  m_ProcessExiting{ false };
     std::atomic<int>   m_TargetSlot{ -1 };
+    std::atomic<bool>  m_DeathActive{ false };
+    std::atomic<bool>  m_DeathRestartPending{ false };
+    std::atomic<float> m_DeathDurationSec{ 18.0f };
+    float              m_DeathElapsed = 0.0f;
     std::atomic<bool>  m_Paused{ false };
     std::atomic<float> m_GameVolumeScale{ 1.0f };
     std::atomic<float> m_FadeInSec{ 1.5f };
