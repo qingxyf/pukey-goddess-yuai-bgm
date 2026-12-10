@@ -186,6 +186,9 @@ static bool IsPointInPanel(float x, float y) {
 
 static LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     try {
+        if (g_Cb.onGameThreadSync) {
+            g_Cb.onGameThreadSync();
+        }
         if (g_FileDialogOpen.load()) {
             if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
                 return 0;

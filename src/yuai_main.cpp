@@ -128,10 +128,13 @@ namespace Offsets {
     constexpr uintptr_t Status_AlcoholMax                 = 0x12C;
     constexpr uintptr_t Status_OwnerDrinkerWeak           = 0x1C8;
 
-    // UBCS_AudioDirector_MainGame
+    // UBCS_AudioDirector_MainGame (verified in 0x144D49B90..0x144D49E50)
     constexpr uintptr_t Director_MainGameWeak             = 0x3B0;
     constexpr uintptr_t Director_SearchModeWeak           = 0x3B8;
+    constexpr uintptr_t Director_IsBattleBgmPlaying       = 0x3E0; // 1 = active battle BGM, 0 = SearchMode/lobby/none
     constexpr uintptr_t Director_IsActiveVTable           = 0x2E8;
+    constexpr uintptr_t MainGameDir_PlayerDrinker         = 0xB8;  // ABCS_Drinker_Player*
+    constexpr uintptr_t Drinker_StatusComp                = 0x340; // UBCS_DrinkerStatusComponent*
 
     // UBCS_UserSettingsSubsystem
     constexpr uintptr_t UserSettings_SoundVolumes         = 0x58; // {int32 Master, int32 BGM, int32 SE, int32 Voice}
@@ -562,7 +565,75 @@ static void TriggerDeathBgm(const char* trigger, bool onGameThread) {
     }
 }
 
+static bool QueryDirectorActive(void* weakPtr) {
+    if (!weakPtr || !g_FnWeakGet) return false;
+    __try {
+        void* dir = g_FnWeakGet(weakPtr);
+        if (!dir || !IsUObjectAlive(dir)) return false;
+        uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(dir);
+        if (!vtable) return false;
+        auto fnIsActive = *reinterpret_cast<FnDirectorIsActive*>(vtable + Offsets::Director_IsActiveVTable);
+        return fnIsActive ? fnIsActive(dir) : false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ReadDirectorBattleBgmFlagSafe(void* audioDir) {
+    if (!audioDir || !IsUObjectAlive(audioDir)) return false;
+    __try {
+        return (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(audioDir) + Offsets::Director_IsBattleBgmPlaying)) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void TryCachePlayerStatusFromAudioDirector(void* audioDir) {
+    if (!audioDir || !g_FnWeakGet || !IsUObjectAlive(audioDir)) return;
+    __try {
+        void* mgDir = g_FnWeakGet(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(audioDir) + Offsets::Director_MainGameWeak));
+        if (!mgDir || !IsUObjectAlive(mgDir)) return;
+        void* playerDrinker = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgDir) + Offsets::MainGameDir_PlayerDrinker);
+        if (!playerDrinker || !IsUObjectAlive(playerDrinker)) return;
+        void* statusComp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(playerDrinker) + Offsets::Drinker_StatusComp);
+        if (statusComp && IsUObjectAlive(statusComp)) {
+            g_PlayerStatusComp.store(statusComp);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// Single source of truth matching UBCS_AudioDirector_MainGame::RefreshBGM (0x144D49B90):
+// True ONLY when SearchMode (lobby/exploration) is NOT active, MainGameDirector IS active,
+// AND the game itself has resolved an active battle BGM ([AudioDirector + 0x3E0] == 1).
+static bool IsStrictlyInActiveBattleOnGameThread(void* audioDir, bool* outSearchActive = nullptr) {
+    if (outSearchActive) *outSearchActive = false;
+    if (!audioDir || !IsUObjectAlive(audioDir)) return false;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(audioDir);
+    const bool searchActive = QueryDirectorActive(reinterpret_cast<void*>(base + Offsets::Director_SearchModeWeak));
+    if (outSearchActive) *outSearchActive = searchActive;
+    if (searchActive) return false;
+
+    const bool mainGameActive = QueryDirectorActive(reinterpret_cast<void*>(base + Offsets::Director_MainGameWeak));
+    if (!mainGameActive) return false;
+
+    return ReadDirectorBattleBgmFlagSafe(audioDir);
+}
+
 static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onGameThread) {
+    // Re-verify battle state strictly so lobby/exploration/title never trigger custom BGM
+    void* dir = g_AudioDirector.load();
+    bool inBattle = g_InMainGame.load();
+    if (onGameThread && dir) {
+        inBattle = IsStrictlyInActiveBattleOnGameThread(dir);
+        g_InMainGame.store(inBattle);
+    } else if (!onGameThread && dir) {
+        if (!IsUObjectAlive(dir) || !ReadDirectorBattleBgmFlagSafe(dir)) {
+            inBattle = false;
+            g_InMainGame.store(false);
+        }
+    }
+
     bool bBusted = false;
     int32_t cur = 0;
     int32_t maxVal = 100;
@@ -582,18 +653,17 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
     }
 
     int newSlot = -1;
-    if (haveComp) {
-        if (cur > 0 && !bBusted) {
-            g_InMainGame.store(true);
+    if (inBattle) {
+        if (haveComp) {
+            const int32_t remaining = maxVal - cur;
+            const float remainingPct = static_cast<float>(remaining) / static_cast<float>(maxVal);
+            newSlot = SelectMatchingSlot(remainingPct, bBusted, true, remaining);
+            LogMsg("[%s] Alcohol cur=%d max=%d rem=%d (%.1f%%) busted=%d inBattle=1 -> slot=%d",
+                trigger, cur, maxVal, remaining, remainingPct * 100.0f, bBusted ? 1 : 0, newSlot);
+        } else {
+            // Battle just started before statusComp was cached -> treat as 100% full tolerance
+            newSlot = SelectMatchingSlot(1.0f, false, true, 100);
         }
-        const int32_t remaining = maxVal - cur;
-        const float remainingPct = static_cast<float>(remaining) / static_cast<float>(maxVal);
-        newSlot = SelectMatchingSlot(remainingPct, bBusted, g_InMainGame.load(), remaining);
-        LogMsg("[%s] Alcohol cur=%d max=%d rem=%d (%.1f%%) busted=%d mainGame=%d -> slot=%d",
-            trigger, cur, maxVal, remaining, remainingPct * 100.0f, bBusted ? 1 : 0, g_InMainGame.load() ? 1 : 0, newSlot);
-    } else if (g_InMainGame.load()) {
-        // Battle just started before first alcohol update -> treat as 100% full tolerance
-        newSlot = SelectMatchingSlot(1.0f, false, true, 100);
     }
 
     if (onGameThread) {
@@ -627,7 +697,13 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
     if (isPlayer) {
         try {
             g_PlayerStatusComp.store(self);
-            g_InMainGame.store(true);
+            void* dir = g_AudioDirector.load();
+            bool searchActive = false;
+            if (!dir || IsStrictlyInActiveBattleOnGameThread(dir, &searchActive) || !searchActive) {
+                if (!searchActive) {
+                    g_InMainGame.store(true);
+                }
+            }
             bool nowBusted = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(self) + Offsets::Status_bBusted)) != 0;
             if (!wasBusted && nowBusted) {
                 TriggerDeathBgm("ConsumeDrinksBust", true);
@@ -668,45 +744,35 @@ static void __fastcall Hook_Reset(void* self) {
     if (IsPlayerStatusComponent(self)) {
         g_PlayerStatusComp.store(self);
         g_Player.CancelDeathTrack();
-        if (g_InMainGame.load()) {
-            EvaluatePlayerStatus(self, "PlayerResetInBattle", true);
-        } else {
-            ApplyTargetSlotOnGameThread(-1, "PlayerReset", true);
-        }
-    }
-}
-
-static bool QueryDirectorActive(void* weakPtr) {
-    if (!weakPtr || !g_FnWeakGet) return false;
-    __try {
-        void* dir = g_FnWeakGet(weakPtr);
-        if (!dir) return false;
-        uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(dir);
-        if (!vtable) return false;
-        auto fnIsActive = *reinterpret_cast<FnDirectorIsActive*>(vtable + Offsets::Director_IsActiveVTable);
-        return fnIsActive ? fnIsActive(dir) : false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        EvaluatePlayerStatus(self, "PlayerReset", true);
     }
 }
 
 static void __fastcall Hook_RefreshBGM(void* self) {
     g_AudioDirector.store(self);
 
-    const bool searchActive = QueryDirectorActive(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(self) + Offsets::Director_SearchModeWeak));
-    const bool mainGameActive = !searchActive && QueryDirectorActive(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(self) + Offsets::Director_MainGameWeak));
-
-    g_InMainGame.store(mainGameActive);
+    // Call original FIRST so directors are bound and [self+0x3E0] (bIsBattleBgmPlaying) is freshly updated!
     g_Orig_RefreshBGM(self);
 
-    // Keep Death BGM playing uninterrupted through death / settlement transitions
+    TryCachePlayerStatusFromAudioDirector(self);
+
+    bool searchActive = false;
+    const bool inBattle = IsStrictlyInActiveBattleOnGameThread(self, &searchActive);
+    g_InMainGame.store(inBattle);
+
+    // Keep Death BGM playing uninterrupted through death / settlement screen (unless SearchMode lobby started)
     if (g_Player.IsDeathTrackActive()) {
-        ApplyTargetSlotOnGameThread(-1, "RefreshBGM_DuringDeath", false);
+        if (searchActive) {
+            g_Player.CancelDeathTrack();
+            ApplyTargetSlotOnGameThread(-1, "RefreshBGM_SearchCancelsDeath", true);
+        } else {
+            ApplyTargetSlotOnGameThread(-1, "RefreshBGM_DuringDeath", false);
+        }
         return;
     }
 
-    if (!mainGameActive) {
-        ApplyTargetSlotOnGameThread(-1, searchActive ? "SearchMode" : "NotMainGame", true);
+    if (!inBattle) {
+        ApplyTargetSlotOnGameThread(-1, searchActive ? "SearchMode" : "NotInBattle", true);
     } else {
         EvaluatePlayerStatus(g_PlayerStatusComp.load(), "RefreshBGM_Battle", true);
     }
@@ -715,6 +781,18 @@ static void __fastcall Hook_RefreshBGM(void* self) {
 static void __fastcall Hook_SetBGM(void* self, uint8_t layer, void* sound, const void* params, void* requester) {
     g_AudioSubsystem.store(self);
     g_Orig_SetBGM(self, layer, sound, params, requester);
+
+    // If not strictly in battle (e.g. Title screen, Lobby/SearchMode, Settlement), stop threshold BGM immediately
+    if (!g_Player.IsDeathTrackActive()) {
+        void* dir = g_AudioDirector.load();
+        if (!dir || !IsStrictlyInActiveBattleOnGameThread(dir)) {
+            g_InMainGame.store(false);
+            if (g_ActiveSlot.load() >= 0) {
+                ApplyTargetSlotOnGameThread(-1, "SetBGM_LeftBattle", true);
+                return;
+            }
+        }
+    }
 
     const bool anyCustomPlaying = (g_ActiveSlot.load() >= 0) || g_Player.IsDeathTrackActive();
     bool mute = true;
@@ -776,9 +854,12 @@ static void __fastcall Hook_StopAllBGM(void* self, float fadeOutTime) {
     g_AudioSubsystem.store(self);
     if (g_Player.IsDeathTrackActive()) {
         // Do not cut short the 18s Death BGM when game stops battle BGM on Game Over
+        g_InMainGame.store(false);
         g_Orig_StopAllBGM(self, fadeOutTime);
         return;
     }
+    // Mid-match quit / level transition: clear battle flag and stop custom BGM immediately
+    g_InMainGame.store(false);
     if (g_ActiveSlot.load() >= 0 || g_GameBgmMutedByMod.load()) {
         ApplyTargetSlotOnGameThread(-1, "StopAllBGM", false);
         g_GameBgmMutedByMod.store(false);
@@ -874,9 +955,12 @@ static void WatchdogLoop() {
         const bool dirAlive  = (dir == nullptr) || IsUObjectAlive(dir);
 
         if ((comp != nullptr && !compAlive) || !dirAlive) {
+            // Left MainGame level (e.g. mid-match quit to Title Screen)
             g_InMainGame.store(false);
             g_ActiveSlot.store(-1);
             g_Player.SetTargetSlot(-1);
+            g_Player.SetPaused(false);
+            g_NeedMuteSyncOnGameThread.store(true);
             g_PlayerStatusComp.store(nullptr);
             g_AudioDirector.store(nullptr);
             lastCur = -1;
@@ -885,8 +969,19 @@ static void WatchdogLoop() {
             continue;
         }
 
-        // Safety net: catch any out-of-band alcohol/bust change that bypassed hooked setters
-        if (compAlive) {
+        // Check game's authoritative Battle BGM flag ([AudioDirector + 0x3E0]):
+        // turns 0 immediately when entering SearchMode (lobby/exploration) or when battle ends!
+        const bool battleFlag = (dir == nullptr) ? g_InMainGame.load() : ReadDirectorBattleBgmFlagSafe(dir);
+        if (dir != nullptr && !battleFlag) {
+            if (g_InMainGame.exchange(false) || g_ActiveSlot.load() >= 0) {
+                g_ActiveSlot.store(-1);
+                g_Player.SetTargetSlot(-1);
+                g_NeedMuteSyncOnGameThread.store(true);
+            }
+        }
+
+        // Safety net: catch any out-of-band alcohol/bust change ONLY while strictly in active battle
+        if (compAlive && battleFlag && g_InMainGame.load()) {
             int32_t cur = 0, maxVal = 0;
             bool busted = false;
             if (ReadPlayerStatusSnapshotSafe(comp, cur, maxVal, busted)) {
@@ -1076,6 +1171,11 @@ static DWORD WINAPI ModInitThread(LPVOID) {
             }
         } else {
             ReevaluateFromUiThread();
+        }
+    };
+    cb.onGameThreadSync = []() {
+        if (g_NeedMuteSyncOnGameThread.exchange(false)) {
+            ApplyTargetSlotOnGameThread(g_ActiveSlot.load(), "GameThreadSync", true);
         }
     };
     cb.logInfo = [](const char* msg) { LogMsg("[Overlay] %s", msg); };

@@ -20,6 +20,9 @@ struct OverlayCallbacks {
     std::function<void(int slotIdx, float newVolumeDb)> onTrackVolumeDbChanged;
     std::function<void(int slotIdx, bool newEnabled)> onTrackEnabledChanged;
 
+    // Called opportunistically from WndProc (GameThread) to flush pending audio mute/unmute syncs
+    std::function<void()> onGameThreadSync;
+
     // Optional debug log callback
     std::function<void(const char*)> logInfo;
 };
