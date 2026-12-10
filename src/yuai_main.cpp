@@ -210,6 +210,12 @@ static std::atomic<bool>  g_GameBgmMutedByMod{ false };
 static std::atomic<float> g_SavedGameBgmVolume{ 1.0f };
 static std::atomic<bool>  g_NeedMuteSyncOnGameThread{ false };
 static thread_local bool  t_InInternalFadeCall = false;
+static thread_local bool  t_InRefreshBGM = false;
+
+static void RequestMuteSyncOnGameThread() {
+    g_NeedMuteSyncOnGameThread.store(true);
+    OverlayUI::WakeGameThread();
+}
 
 static std::atomic<bool>  g_WatchdogRunning{ false };
 static std::thread        g_WatchdogThread;
@@ -553,7 +559,7 @@ static void TriggerDeathBgm(const char* trigger, bool onGameThread) {
                     CallGameFadeBGMVolumeOnGameThread(sub, 0.0f, 0.35f);
                 }
             } else {
-                g_NeedMuteSyncOnGameThread.store(true);
+                RequestMuteSyncOnGameThread();
             }
         }
     } else {
@@ -561,7 +567,7 @@ static void TriggerDeathBgm(const char* trigger, bool onGameThread) {
         if (onGameThread) {
             ApplyTargetSlotOnGameThread(-1, trigger, true);
         } else {
-            g_NeedMuteSyncOnGameThread.store(true);
+            RequestMuteSyncOnGameThread();
         }
     }
 }
@@ -628,6 +634,17 @@ static bool IsStrictlyInActiveBattleOnGameThread(void* audioDir, bool* outSearch
     return ReadDirectorBattleBgmFlagSafe(audioDir);
 }
 
+static bool ReadPlayerStatusSnapshotSafe(void* comp, int32_t& outCur, int32_t& outMax, bool& outBusted);
+
+static bool ReadBustedFlagSafe(void* comp) {
+    if (!comp || !IsUObjectAlive(comp) || !IsPlayerStatusComponent(comp)) return false;
+    __try {
+        return (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(comp) + Offsets::Status_bBusted)) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onGameThread) {
     // Re-verify battle state strictly so lobby/exploration/title never trigger custom BGM
     void* dir = g_AudioDirector.load();
@@ -635,6 +652,10 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
     if (onGameThread && dir) {
         inBattle = IsStrictlyInActiveBattleOnGameThread(dir);
         g_InMainGame.store(inBattle);
+        if (inBattle && (!statusComp || !IsUObjectAlive(statusComp))) {
+            TryCachePlayerStatusFromAudioDirector(dir);
+            statusComp = g_PlayerStatusComp.load();
+        }
     } else if (!onGameThread && dir) {
         if (!IsUObjectAlive(dir) || !ReadDirectorBattleBgmFlagSafe(dir)) {
             inBattle = false;
@@ -645,19 +666,17 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
     bool bBusted = false;
     int32_t cur = 0;
     int32_t maxVal = 100;
-    bool haveComp = false;
+    const bool haveComp = ReadPlayerStatusSnapshotSafe(statusComp, cur, maxVal, bBusted);
 
-    if (statusComp && IsUObjectAlive(statusComp) && IsPlayerStatusComponent(statusComp)) {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(statusComp);
-        bBusted = (*reinterpret_cast<const uint8_t*>(base + Offsets::Status_bBusted)) != 0;
-        cur = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholCurrent);
-        maxVal = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholMax);
-        haveComp = (maxVal > 0);
-    }
-
-    if (bBusted && g_Player.IsDeathTrackActive()) {
-        // Death BGM is already playing; do not override it
-        return;
+    if (g_Player.IsDeathTrackActive()) {
+        if (inBattle && haveComp && !bBusted) {
+            // Player is alive in a new/restarted battle -> stop Death BGM and resume normal track logic
+            LogMsg("[%s] Alive player in active battle -> cancelling Death BGM", trigger);
+            g_Player.CancelDeathTrack();
+        } else {
+            // Still dead / settlement screen -> do not override Death BGM
+            return;
+        }
     }
 
     int newSlot = -1;
@@ -669,8 +688,8 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
             LogMsg("[%s] Alcohol cur=%d max=%d rem=%d (%.1f%%) busted=%d inBattle=1 -> slot=%d",
                 trigger, cur, maxVal, remaining, remainingPct * 100.0f, bBusted ? 1 : 0, newSlot);
         } else {
-            // Battle just started before statusComp was cached -> treat as 100% full tolerance
-            newSlot = SelectMatchingSlot(1.0f, false, true, 100);
+            // Player status component not ready yet -> keep current slot instead of blindly guessing 100%
+            return;
         }
     }
 
@@ -679,7 +698,7 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
     } else {
         g_ActiveSlot.store(newSlot);
         g_Player.SetTargetSlot(newSlot);
-        g_NeedMuteSyncOnGameThread.store(true);
+        RequestMuteSyncOnGameThread();
     }
 }
 
@@ -695,8 +714,8 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
     bool wasBusted = false;
     try {
         isPlayer = IsPlayerStatusComponent(self);
-        if (isPlayer && self) {
-            wasBusted = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(self) + Offsets::Status_bBusted)) != 0;
+        if (isPlayer) {
+            wasBusted = ReadBustedFlagSafe(self);
         }
     } catch (...) {}
 
@@ -712,9 +731,11 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
                     g_InMainGame.store(true);
                 }
             }
-            bool nowBusted = (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(self) + Offsets::Status_bBusted)) != 0;
+            bool nowBusted = ReadBustedFlagSafe(self);
             if (!wasBusted && nowBusted) {
-                TriggerDeathBgm("ConsumeDrinksBust", true);
+                if (!g_Player.IsDeathTrackActive()) {
+                    TriggerDeathBgm("ConsumeDrinksBust", true);
+                }
             } else {
                 EvaluatePlayerStatus(self, "ConsumeDrinks", true);
             }
@@ -740,10 +761,22 @@ static void __fastcall Hook_SetAlcoholMax(void* self, int32_t newMax) {
 }
 
 static void __fastcall Hook_Bust(void* self) {
+    bool isPlayer = false;
+    bool wasBusted = false;
+    try {
+        isPlayer = IsPlayerStatusComponent(self);
+        if (isPlayer) {
+            wasBusted = ReadBustedFlagSafe(self);
+        }
+    } catch (...) {}
+
     g_Orig_Bust(self);
-    if (IsPlayerStatusComponent(self)) {
+
+    if (isPlayer) {
         g_PlayerStatusComp.store(self);
-        TriggerDeathBgm("PlayerBusted", true);
+        if (!wasBusted && !g_Player.IsDeathTrackActive()) {
+            TriggerDeathBgm("PlayerBusted", true);
+        }
     }
 }
 
@@ -760,7 +793,10 @@ static void __fastcall Hook_RefreshBGM(void* self) {
     g_AudioDirector.store(self);
 
     // Call original FIRST so directors are bound and [self+0x3E0] (bIsBattleBgmPlaying) is freshly updated!
+    // Guard with t_InRefreshBGM so inner SetBGM calls don't prematurely stop custom BGM before +0x3E0 updates.
+    t_InRefreshBGM = true;
     g_Orig_RefreshBGM(self);
+    t_InRefreshBGM = false;
 
     TryCachePlayerStatusFromAudioDirector(self);
 
@@ -768,11 +804,25 @@ static void __fastcall Hook_RefreshBGM(void* self) {
     const bool inBattle = IsStrictlyInActiveBattleOnGameThread(self, &searchActive);
     g_InMainGame.store(inBattle);
 
-    // Keep Death BGM playing uninterrupted through death / settlement screen (unless SearchMode lobby started)
+    // Keep Death BGM playing uninterrupted through death / settlement screen,
+    // EXCEPT cancel immediately if entering SearchMode lobby OR starting a fresh battle with an alive player.
     if (g_Player.IsDeathTrackActive()) {
         if (searchActive) {
             g_Player.CancelDeathTrack();
             ApplyTargetSlotOnGameThread(-1, "RefreshBGM_SearchCancelsDeath", true);
+            return;
+        }
+        bool aliveInNewBattle = false;
+        if (inBattle) {
+            int32_t cur = 0, maxVal = 0;
+            bool busted = false;
+            if (ReadPlayerStatusSnapshotSafe(g_PlayerStatusComp.load(), cur, maxVal, busted)) {
+                aliveInNewBattle = !busted;
+            }
+        }
+        if (aliveInNewBattle) {
+            g_Player.CancelDeathTrack();
+            EvaluatePlayerStatus(g_PlayerStatusComp.load(), "RefreshBGM_RetryCancelsDeath", true);
         } else {
             ApplyTargetSlotOnGameThread(-1, "RefreshBGM_DuringDeath", false);
         }
@@ -790,8 +840,8 @@ static void __fastcall Hook_SetBGM(void* self, uint8_t layer, void* sound, const
     g_AudioSubsystem.store(self);
     g_Orig_SetBGM(self, layer, sound, params, requester);
 
-    // If not strictly in battle (e.g. Title screen, Lobby/SearchMode, Settlement), stop threshold BGM immediately
-    if (!g_Player.IsDeathTrackActive()) {
+    // Defer battle-exit check while inside RefreshBGM (it updates [AudioDirector+0x3E0] after calling SetBGM)
+    if (!t_InRefreshBGM && !g_Player.IsDeathTrackActive()) {
         void* dir = g_AudioDirector.load();
         if (!dir || !IsStrictlyInActiveBattleOnGameThread(dir)) {
             g_InMainGame.store(false);
@@ -928,7 +978,7 @@ static void __fastcall Hook_SettingResetDefaults(void* self) {
 // 6. Watchdog Thread (Object Liveness + Out-of-Band Alcohol & Death Sync)
 // ============================================================================
 static bool ReadPlayerStatusSnapshotSafe(void* comp, int32_t& outCur, int32_t& outMax, bool& outBusted) {
-    if (!comp || !IsUObjectAlive(comp)) return false;
+    if (!comp || !IsUObjectAlive(comp) || !IsPlayerStatusComponent(comp)) return false;
     __try {
         const uintptr_t base = reinterpret_cast<uintptr_t>(comp);
         outBusted = (*reinterpret_cast<const uint8_t*>(base + Offsets::Status_bBusted)) != 0;
@@ -941,6 +991,7 @@ static bool ReadPlayerStatusSnapshotSafe(void* comp, int32_t& outCur, int32_t& o
 }
 
 static void WatchdogLoop() {
+    void* lastComp = nullptr;
     int32_t lastCur = -1;
     int32_t lastMax = -1;
     bool lastBusted = false;
@@ -952,7 +1003,7 @@ static void WatchdogLoop() {
         const bool nowDeathActive = g_Player.IsDeathTrackActive();
         if (wasDeathActive && !nowDeathActive) {
             // 18s Death BGM finished -> request restoring game BGM
-            g_NeedMuteSyncOnGameThread.store(true);
+            RequestMuteSyncOnGameThread();
         }
         wasDeathActive = nowDeathActive;
 
@@ -963,18 +1014,27 @@ static void WatchdogLoop() {
         const bool dirAlive  = (dir == nullptr) || IsUObjectAlive(dir);
 
         if ((comp != nullptr && !compAlive) || !dirAlive) {
-            // Left MainGame level (e.g. mid-match quit to Title Screen)
+            // Left MainGame level (e.g. mid-match or post-death quit to Title Screen)
             g_InMainGame.store(false);
             g_ActiveSlot.store(-1);
+            g_Player.CancelDeathTrack();
             g_Player.SetTargetSlot(-1);
             g_Player.SetPaused(false);
-            g_NeedMuteSyncOnGameThread.store(true);
+            RequestMuteSyncOnGameThread();
             g_PlayerStatusComp.store(nullptr);
             g_AudioDirector.store(nullptr);
+            lastComp = nullptr;
             lastCur = -1;
             lastMax = -1;
             lastBusted = false;
             continue;
+        }
+
+        if (comp != lastComp) {
+            lastComp = comp;
+            lastCur = -1;
+            lastMax = -1;
+            lastBusted = false;
         }
 
         // Check game's authoritative Battle BGM flag ([AudioDirector + 0x3E0]):
@@ -984,7 +1044,7 @@ static void WatchdogLoop() {
             if (g_InMainGame.exchange(false) || g_ActiveSlot.load() >= 0) {
                 g_ActiveSlot.store(-1);
                 g_Player.SetTargetSlot(-1);
-                g_NeedMuteSyncOnGameThread.store(true);
+                RequestMuteSyncOnGameThread();
             }
         }
 
@@ -1001,7 +1061,10 @@ static void WatchdogLoop() {
 
                     if (newlyBusted && !g_Player.IsDeathTrackActive()) {
                         TriggerDeathBgm("WatchdogBust", false);
-                    } else if (!busted && !g_Player.IsDeathTrackActive()) {
+                    } else if (!busted) {
+                        if (g_Player.IsDeathTrackActive()) {
+                            g_Player.CancelDeathTrack();
+                        }
                         EvaluatePlayerStatus(comp, "WatchdogSync", false);
                     }
                 }
@@ -1046,7 +1109,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         LoadSettingsFromIni(g_Settings, g_IniPath);
     }
 
-    LogMsg("=== yuai.asi v2.2.0 Starting ===");
+    LogMsg("=== yuai.asi v2.2.3 Starting ===");
 
     g_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_Base) return 0;
@@ -1175,7 +1238,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         if (slotIdx == kDeathTrackIndex) {
             if (!newEnabled) {
                 g_Player.CancelDeathTrack();
-                g_NeedMuteSyncOnGameThread.store(true);
+                RequestMuteSyncOnGameThread();
             }
         } else {
             ReevaluateFromUiThread();

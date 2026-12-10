@@ -29,5 +29,6 @@ struct OverlayCallbacks {
 
 namespace OverlayUI {
     bool Initialize(const OverlayCallbacks& callbacks);
+    void WakeGameThread();
     void Shutdown();
 }

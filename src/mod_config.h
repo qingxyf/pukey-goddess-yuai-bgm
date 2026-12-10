@@ -28,7 +28,7 @@ struct ModSettings {
     TrackSlotConfig tracks[kTrackCount];
     float fadeInSeconds = 1.5f;
     float fadeOutSeconds = 1.5f;
-    float minRemainingPercent = 0.01f; // > 1%
+    float minRemainingPercent = 0.0f; // > 0 (remainingAbs >= 1 && !bBusted)
     bool muteGameBgm = true;
     bool syncGamePause = true;
     bool enableLog = false;
@@ -120,7 +120,7 @@ inline void LoadSettingsFromIni(ModSettings& s, const std::wstring& iniPath) {
 
     s.fadeInSeconds = std::clamp(ReadIniFloatSafe(L"General", L"FadeInSeconds", 1.5f, iniPath), 0.05f, 10.0f);
     s.fadeOutSeconds = std::clamp(ReadIniFloatSafe(L"General", L"FadeOutSeconds", 1.5f, iniPath), 0.05f, 10.0f);
-    s.minRemainingPercent = std::clamp(ReadIniFloatSafe(L"General", L"MinRemainingPercent", 0.01f, iniPath), 0.0f, 0.5f);
+    s.minRemainingPercent = std::clamp(ReadIniFloatSafe(L"General", L"MinRemainingPercent", 0.0f, iniPath), 0.0f, 0.5f);
     s.muteGameBgm = GetPrivateProfileIntW(L"General", L"MuteGameBGM", 1, iniPath.c_str()) != 0;
     s.syncGamePause = GetPrivateProfileIntW(L"General", L"SyncGamePause", 1, iniPath.c_str()) != 0;
     s.enableLog = GetPrivateProfileIntW(L"General", L"EnableLog", 0, iniPath.c_str()) != 0;

@@ -7,8 +7,8 @@ IDR_BGM_LOW   RCDATA "..\\assets_raw\\yuai_raw.mp3"
 IDR_BGM_DEATH RCDATA "..\\assets_raw\\guanyu_raw.mp3"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,2,2,0
- PRODUCTVERSION 2,2,2,0
+ FILEVERSION 2,2,3,0
+ PRODUCTVERSION 2,2,3,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "yuai"
             VALUE "FileDescription", "PUKEY GODDESS SHOT TRICK - Custom BGM & Death Music Mod"
-            VALUE "FileVersion", "2.2.2.0"
+            VALUE "FileVersion", "2.2.3.0"
             VALUE "InternalName", "yuai.asi"
             VALUE "OriginalFilename", "yuai.asi"
             VALUE "ProductName", "yuai Custom BGM Mod"
-            VALUE "ProductVersion", "2.2.2.0"
+            VALUE "ProductVersion", "2.2.3.0"
         END
     END
     BLOCK "VarFileInfo"

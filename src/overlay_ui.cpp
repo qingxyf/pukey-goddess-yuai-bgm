@@ -56,6 +56,7 @@ static float g_PanelX = 0.0f, g_PanelY = 0.0f, g_PanelW = 0.0f, g_PanelH = 0.0f;
 
 // Window & WndProc
 static HWND g_Hwnd = nullptr;
+static std::atomic<HWND> g_AtomicHwnd{ nullptr };
 static WNDPROC g_OrigWndProc = nullptr;
 
 // Graphics state
@@ -994,6 +995,7 @@ static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
         }
 
         g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc)));
+        g_AtomicHwnd.store(g_Hwnd);
         g_ImGuiReady = true;
         LogOverlay("OverlayUI initialized on Direct3D 12!");
         return true;
@@ -1026,6 +1028,7 @@ static bool InitImGuiForSwapChain(IDXGISwapChain* swapChain) {
         ImGui_ImplDX11_Init(g_D3D11Device, g_D3D11Ctx);
 
         g_OrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Hook_WndProc)));
+        g_AtomicHwnd.store(g_Hwnd);
         g_ImGuiReady = true;
         LogOverlay("OverlayUI initialized on Direct3D 11!");
         return true;
@@ -1303,8 +1306,17 @@ bool Initialize(const OverlayCallbacks& callbacks) {
     return InstallGraphicsHooks();
 }
 
+void WakeGameThread() {
+    if (g_ShuttingDown.load()) return;
+    HWND hwnd = g_AtomicHwnd.load();
+    if (hwnd && IsWindow(hwnd)) {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+    }
+}
+
 void Shutdown() {
     g_ShuttingDown.store(true);
+    g_AtomicHwnd.store(nullptr);
     std::lock_guard<std::recursive_mutex> imguiLock(g_ImGuiMutex);
     if (g_Hwnd && g_OrigWndProc) {
         SetWindowLongPtrW(g_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_OrigWndProc));
