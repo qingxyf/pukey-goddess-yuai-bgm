@@ -102,6 +102,7 @@ namespace GameRVA {
     constexpr uintptr_t AudioDirector_RefreshBGM          = 0x4D49B90;
 
     // UBCS_AudioSubsystem
+    constexpr uintptr_t AudioSubsystem_ClearBGM           = 0x4D4AB70;
     constexpr uintptr_t AudioSubsystem_SetBGM             = 0x4D4D200;
     constexpr uintptr_t AudioSubsystem_SetBGMPaused       = 0x4D4D480;
     constexpr uintptr_t AudioSubsystem_FadeBGMVolume      = 0x4D4D5E0;
@@ -137,6 +138,10 @@ namespace Offsets {
     constexpr uintptr_t MainGameDir_DrinkerSlot1          = 0xB8;  // Opponent Drinker* (FEMME)
     constexpr uintptr_t Drinker_StatusComp                = 0x340; // UBCS_DrinkerStatusComponent*
 
+    // UBCS_AudioSubsystem (verified in SetBGM 0x144D4D200, ClearBGM 0x144D4AB70, StopAllBGM 0x144D4D890)
+    constexpr uintptr_t AudioSubsystem_BaseBgm            = 0x48;  // EBCS_BGMLayer::Base (0) USoundBase*
+    constexpr uintptr_t AudioSubsystem_EventBgm           = 0x68;  // EBCS_BGMLayer::Event (1) override USoundBase*
+
     // UBCS_UserSettingsSubsystem
     constexpr uintptr_t UserSettings_SoundVolumes         = 0x58; // {int32 Master, int32 BGM, int32 SE, int32 Voice}
     constexpr uintptr_t UserSettings_ActiveSettingMenu    = 0x78; // FWeakObjectPtr<UBCS_SettingMenuWidget>
@@ -169,6 +174,7 @@ using FnConsumeDrinks    = bool    (__fastcall*)(void* self, const void* arg2, v
 using FnSetCurrentAlco   = void    (__fastcall*)(void* self, int32_t newVal, bool bBroadcast);
 using FnSetAlcoMax       = void    (__fastcall*)(void* self, int32_t newMax);
 using FnVoidSelf         = void    (__fastcall*)(void* self);
+using FnClearBGM         = void    (__fastcall*)(void* self, uint8_t layer, float fadeOutTime, void* requester);
 using FnSetBGM           = void    (__fastcall*)(void* self, uint8_t layer, void* sound, const void* params, void* requester);
 using FnSetBGMPaused     = void    (__fastcall*)(void* self, bool bPaused);
 using FnFadeBGMVolume    = void    (__fastcall*)(void* self, float targetVolume, float duration, void* requester);
@@ -188,6 +194,7 @@ static FnSetAlcoMax     g_Orig_SetAlcoholMax = nullptr;
 static FnVoidSelf       g_Orig_Bust = nullptr;
 static FnVoidSelf       g_Orig_Reset = nullptr;
 static FnVoidSelf       g_Orig_RefreshBGM = nullptr;
+static FnClearBGM       g_Orig_ClearBGM = nullptr;
 static FnSetBGM         g_Orig_SetBGM = nullptr;
 static FnSetBGMPaused   g_Orig_SetBGMPaused = nullptr;
 static FnFadeBGMVolume  g_Orig_FadeBGMVolume = nullptr;
@@ -201,6 +208,7 @@ static FnVoidSelf       g_Orig_SettingResetDefaults = nullptr;
 static MultiTrackBgmPlayer g_Player;
 static std::atomic<void*> g_AudioSubsystem{ nullptr };
 static std::atomic<void*> g_PlayerStatusComp{ nullptr };
+static std::atomic<void*> g_OpponentStatusComp{ nullptr };
 static std::atomic<void*> g_AudioDirector{ nullptr };
 static std::atomic<void*> g_UserSettingsSub{ nullptr };
 
@@ -595,30 +603,69 @@ static bool ReadDirectorBattleBgmFlagSafe(void* audioDir) {
     }
 }
 
-static void TryCachePlayerStatusFromAudioDirector(void* audioDir) {
+static bool IsAudioSubsystemPlayingBaseOnly() {
+    void* sub = g_AudioSubsystem.load();
+    if (!sub || !IsUObjectAlive(sub)) return true;
+    __try {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(sub);
+        void* baseBgm  = *reinterpret_cast<void**>(base + Offsets::AudioSubsystem_BaseBgm);
+        void* eventBgm = *reinterpret_cast<void**>(base + Offsets::AudioSubsystem_EventBgm);
+        return (baseBgm != nullptr) && (eventBgm == nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ReadAnyStatusBustedFlagSafe(void* comp) {
+    if (!comp || !IsUObjectAlive(comp)) return false;
+    __try {
+        return (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(comp) + Offsets::Status_bBusted)) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool IsCachedOpponentBustedSafe() {
+    void* opp = g_OpponentStatusComp.load();
+    if (!opp || !IsUObjectAlive(opp) || IsPlayerStatusComponent(opp)) return false;
+    return ReadAnyStatusBustedFlagSafe(opp);
+}
+
+static void TryCacheDrinkersFromAudioDirector(void* audioDir) {
     if (!audioDir || !g_FnWeakGet || !IsUObjectAlive(audioDir)) return;
     __try {
         void* mgDir = g_FnWeakGet(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(audioDir) + Offsets::Director_MainGameWeak));
         if (!mgDir || !IsUObjectAlive(mgDir)) return;
 
-        // Check both drinker slots and strictly verify ABCS_Drinker_Player so opponent (FEMME) is NEVER cached!
+        // Check both drinker slots and strictly classify player (ABCS_Drinker_Player) vs opponent (FEMME)
+        void* foundPlayerComp = nullptr;
+        void* foundOpponentComp = nullptr;
         const uintptr_t slots[] = { Offsets::MainGameDir_DrinkerSlot0, Offsets::MainGameDir_DrinkerSlot1 };
         for (uintptr_t off : slots) {
             void* drinker = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgDir) + off);
-            if (drinker && IsUObjectAlive(drinker) && IsPlayerDrinkerActor(drinker)) {
-                void* statusComp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(drinker) + Offsets::Drinker_StatusComp);
-                if (statusComp && IsUObjectAlive(statusComp)) {
-                    g_PlayerStatusComp.store(statusComp);
-                    return;
-                }
+            if (!drinker || !IsUObjectAlive(drinker)) continue;
+            void* statusComp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(drinker) + Offsets::Drinker_StatusComp);
+            if (!statusComp || !IsUObjectAlive(statusComp)) continue;
+
+            if (IsPlayerDrinkerActor(drinker)) {
+                foundPlayerComp = statusComp;
+            } else {
+                foundOpponentComp = statusComp;
             }
         }
+        if (foundPlayerComp) {
+            g_PlayerStatusComp.store(foundPlayerComp);
+        }
+        g_OpponentStatusComp.store(foundOpponentComp);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
-// Single source of truth matching UBCS_AudioDirector_MainGame::RefreshBGM (0x144D49B90):
-// True ONLY when SearchMode (lobby/exploration) is NOT active, MainGameDirector IS active,
-// AND the game itself has resolved an active battle BGM ([AudioDirector + 0x3E0] == 1).
+// Single source of truth for whether an active drinking duel is actually in progress:
+// 1. SearchMode (lobby/exploration) is NOT active
+// 2. MainGameDirector IS active
+// 3. AudioDirector has resolved an active battle BGM ([AudioDirector + 0x3E0] == 1)
+// 4. AudioSubsystem has Layer 0 (Base) playing AND Layer 1 (Event/Victory/Settlement override) is NULL
+// 5. Opponent (FEMME) is NOT already busted/defeated (victory ends battle immediately!)
 static bool IsStrictlyInActiveBattleOnGameThread(void* audioDir, bool* outSearchActive = nullptr) {
     if (outSearchActive) *outSearchActive = false;
     if (!audioDir || !IsUObjectAlive(audioDir)) return false;
@@ -631,33 +678,34 @@ static bool IsStrictlyInActiveBattleOnGameThread(void* audioDir, bool* outSearch
     const bool mainGameActive = QueryDirectorActive(reinterpret_cast<void*>(base + Offsets::Director_MainGameWeak));
     if (!mainGameActive) return false;
 
-    return ReadDirectorBattleBgmFlagSafe(audioDir);
+    if (!ReadDirectorBattleBgmFlagSafe(audioDir)) return false;
+    if (!IsAudioSubsystemPlayingBaseOnly()) return false;
+    if (IsCachedOpponentBustedSafe()) return false;
+
+    return true;
 }
 
 static bool ReadPlayerStatusSnapshotSafe(void* comp, int32_t& outCur, int32_t& outMax, bool& outBusted);
 
 static bool ReadBustedFlagSafe(void* comp) {
     if (!comp || !IsUObjectAlive(comp) || !IsPlayerStatusComponent(comp)) return false;
-    __try {
-        return (*reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(comp) + Offsets::Status_bBusted)) != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ReadAnyStatusBustedFlagSafe(comp);
 }
 
 static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onGameThread) {
-    // Re-verify battle state strictly so lobby/exploration/title never trigger custom BGM
+    // Re-verify battle state strictly so lobby/exploration/title/victory/settlement never trigger custom BGM
     void* dir = g_AudioDirector.load();
     bool inBattle = g_InMainGame.load();
     if (onGameThread && dir) {
-        inBattle = IsStrictlyInActiveBattleOnGameThread(dir);
-        g_InMainGame.store(inBattle);
-        if (inBattle && (!statusComp || !IsUObjectAlive(statusComp))) {
-            TryCachePlayerStatusFromAudioDirector(dir);
+        if (!statusComp || !IsUObjectAlive(statusComp) || !g_OpponentStatusComp.load()) {
+            TryCacheDrinkersFromAudioDirector(dir);
             statusComp = g_PlayerStatusComp.load();
         }
+        inBattle = IsStrictlyInActiveBattleOnGameThread(dir);
+        g_InMainGame.store(inBattle);
     } else if (!onGameThread && dir) {
-        if (!IsUObjectAlive(dir) || !ReadDirectorBattleBgmFlagSafe(dir)) {
+        if (!IsUObjectAlive(dir) || !ReadDirectorBattleBgmFlagSafe(dir) ||
+            !IsAudioSubsystemPlayingBaseOnly() || IsCachedOpponentBustedSafe()) {
             inBattle = false;
             g_InMainGame.store(false);
         }
@@ -714,9 +762,7 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
     bool wasBusted = false;
     try {
         isPlayer = IsPlayerStatusComponent(self);
-        if (isPlayer) {
-            wasBusted = ReadBustedFlagSafe(self);
-        }
+        wasBusted = ReadAnyStatusBustedFlagSafe(self);
     } catch (...) {}
 
     bool ret = g_Orig_ConsumeDrinks(self, arg2, arg3, arg4);
@@ -724,13 +770,6 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
     if (isPlayer) {
         try {
             g_PlayerStatusComp.store(self);
-            void* dir = g_AudioDirector.load();
-            bool searchActive = false;
-            if (!dir || IsStrictlyInActiveBattleOnGameThread(dir, &searchActive) || !searchActive) {
-                if (!searchActive) {
-                    g_InMainGame.store(true);
-                }
-            }
             bool nowBusted = ReadBustedFlagSafe(self);
             if (!wasBusted && nowBusted) {
                 if (!g_Player.IsDeathTrackActive()) {
@@ -738,6 +777,15 @@ static bool __fastcall Hook_ConsumeDrinks(void* self, const void* arg2, void* ar
                 }
             } else {
                 EvaluatePlayerStatus(self, "ConsumeDrinks", true);
+            }
+        } catch (...) {}
+    } else if (self && IsUObjectAlive(self)) {
+        try {
+            g_OpponentStatusComp.store(self);
+            bool oppNowBusted = ReadAnyStatusBustedFlagSafe(self);
+            if (!wasBusted && oppNowBusted) {
+                // Opponent (FEMME) just busted -> player WON! Stop battle BGM cleanly.
+                EvaluatePlayerStatus(g_PlayerStatusComp.load(), "OpponentConsumeDrinksBust", true);
             }
         } catch (...) {}
     }
@@ -765,9 +813,7 @@ static void __fastcall Hook_Bust(void* self) {
     bool wasBusted = false;
     try {
         isPlayer = IsPlayerStatusComponent(self);
-        if (isPlayer) {
-            wasBusted = ReadBustedFlagSafe(self);
-        }
+        wasBusted = ReadAnyStatusBustedFlagSafe(self);
     } catch (...) {}
 
     g_Orig_Bust(self);
@@ -777,6 +823,9 @@ static void __fastcall Hook_Bust(void* self) {
         if (!wasBusted && !g_Player.IsDeathTrackActive()) {
             TriggerDeathBgm("PlayerBusted", true);
         }
+    } else if (self && IsUObjectAlive(self)) {
+        g_OpponentStatusComp.store(self);
+        EvaluatePlayerStatus(g_PlayerStatusComp.load(), "OpponentBusted", true);
     }
 }
 
@@ -786,6 +835,9 @@ static void __fastcall Hook_Reset(void* self) {
         g_PlayerStatusComp.store(self);
         g_Player.CancelDeathTrack();
         EvaluatePlayerStatus(self, "PlayerReset", true);
+    } else if (self && IsUObjectAlive(self)) {
+        g_OpponentStatusComp.store(self);
+        EvaluatePlayerStatus(g_PlayerStatusComp.load(), "OpponentReset", true);
     }
 }
 
@@ -793,12 +845,12 @@ static void __fastcall Hook_RefreshBGM(void* self) {
     g_AudioDirector.store(self);
 
     // Call original FIRST so directors are bound and [self+0x3E0] (bIsBattleBgmPlaying) is freshly updated!
-    // Guard with t_InRefreshBGM so inner SetBGM calls don't prematurely stop custom BGM before +0x3E0 updates.
+    // Guard with t_InRefreshBGM so inner SetBGM/ClearBGM calls don't prematurely stop custom BGM before +0x3E0 updates.
     t_InRefreshBGM = true;
     g_Orig_RefreshBGM(self);
     t_InRefreshBGM = false;
 
-    TryCachePlayerStatusFromAudioDirector(self);
+    TryCacheDrinkersFromAudioDirector(self);
 
     bool searchActive = false;
     const bool inBattle = IsStrictlyInActiveBattleOnGameThread(self, &searchActive);
@@ -836,6 +888,26 @@ static void __fastcall Hook_RefreshBGM(void* self) {
     }
 }
 
+static void __fastcall Hook_ClearBGM(void* self, uint8_t layer, float fadeOutTime, void* requester) {
+    g_AudioSubsystem.store(self);
+    g_Orig_ClearBGM(self, layer, fadeOutTime, requester);
+
+    if (t_InRefreshBGM || g_Player.IsDeathTrackActive()) {
+        return;
+    }
+
+    if (layer == 0) {
+        // EBCS_BGMLayer::Base cleared -> battle BGM stopped
+        g_InMainGame.store(false);
+        if (g_ActiveSlot.load() >= 0) {
+            ApplyTargetSlotOnGameThread(-1, "ClearBGM_Base", true);
+        }
+    } else if (layer == 1) {
+        // EBCS_BGMLayer::Event override ended -> resume battle BGM if still strictly in battle
+        EvaluatePlayerStatus(g_PlayerStatusComp.load(), "ClearBGM_EventEnded", true);
+    }
+}
+
 static void __fastcall Hook_SetBGM(void* self, uint8_t layer, void* sound, const void* params, void* requester) {
     g_AudioSubsystem.store(self);
     g_Orig_SetBGM(self, layer, sound, params, requester);
@@ -846,7 +918,7 @@ static void __fastcall Hook_SetBGM(void* self, uint8_t layer, void* sound, const
         if (!dir || !IsStrictlyInActiveBattleOnGameThread(dir)) {
             g_InMainGame.store(false);
             if (g_ActiveSlot.load() >= 0) {
-                ApplyTargetSlotOnGameThread(-1, "SetBGM_LeftBattle", true);
+                ApplyTargetSlotOnGameThread(-1, (layer == 1) ? "SetBGM_EventOverride" : "SetBGM_LeftBattle", true);
                 return;
             }
         }
@@ -1022,12 +1094,18 @@ static void WatchdogLoop() {
             g_Player.SetPaused(false);
             RequestMuteSyncOnGameThread();
             g_PlayerStatusComp.store(nullptr);
+            g_OpponentStatusComp.store(nullptr);
             g_AudioDirector.store(nullptr);
             lastComp = nullptr;
             lastCur = -1;
             lastMax = -1;
             lastBusted = false;
             continue;
+        }
+
+        void* opp = g_OpponentStatusComp.load();
+        if (opp != nullptr && !IsUObjectAlive(opp)) {
+            g_OpponentStatusComp.store(nullptr);
         }
 
         if (comp != lastComp) {
@@ -1037,10 +1115,13 @@ static void WatchdogLoop() {
             lastBusted = false;
         }
 
-        // Check game's authoritative Battle BGM flag ([AudioDirector + 0x3E0]):
-        // turns 0 immediately when entering SearchMode (lobby/exploration) or when battle ends!
+        // Check ALL authoritative battle signals:
+        // 1. [AudioDirector + 0x3E0] == 1 (active battle BGM)
+        // 2. AudioSubsystem Layer 0 (Base) playing AND Layer 1 (Event/Victory/Settlement) NULL
+        // 3. Opponent (FEMME) is NOT busted/defeated
         const bool battleFlag = (dir == nullptr) ? g_InMainGame.load() : ReadDirectorBattleBgmFlagSafe(dir);
-        if (dir != nullptr && !battleFlag) {
+        const bool battleActiveNow = battleFlag && IsAudioSubsystemPlayingBaseOnly() && !IsCachedOpponentBustedSafe();
+        if (dir != nullptr && !battleActiveNow) {
             if (g_InMainGame.exchange(false) || g_ActiveSlot.load() >= 0) {
                 g_ActiveSlot.store(-1);
                 g_Player.SetTargetSlot(-1);
@@ -1049,7 +1130,7 @@ static void WatchdogLoop() {
         }
 
         // Safety net: catch any out-of-band alcohol/bust change ONLY while strictly in active battle
-        if (compAlive && battleFlag && g_InMainGame.load()) {
+        if (compAlive && battleActiveNow && g_InMainGame.load()) {
             int32_t cur = 0, maxVal = 0;
             bool busted = false;
             if (ReadPlayerStatusSnapshotSafe(comp, cur, maxVal, busted)) {
@@ -1109,19 +1190,21 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         LoadSettingsFromIni(g_Settings, g_IniPath);
     }
 
-    LogMsg("=== yuai.asi v2.2.3 Starting ===");
+    LogMsg("=== yuai.asi v2.2.4 Starting ===");
 
     g_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_Base) return 0;
 
     // Verify binary prologues safely before hooking
+    const uint8_t expectClearBGM[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10 };
     const uint8_t expectSetBGM[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
     const uint8_t expectBust[]     = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
     const uint8_t expectConsume[]  = { 0x44, 0x88, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18 };
     const uint8_t expectFadeVol[]  = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x57, 0x41, 0x54 };
     const uint8_t expectAppVol[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
 
-    if (!VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_SetBGM, expectSetBGM, sizeof(expectSetBGM)) ||
+    if (!VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_ClearBGM, expectClearBGM, sizeof(expectClearBGM)) ||
+        !VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_SetBGM, expectSetBGM, sizeof(expectSetBGM)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_Bust, expectBust, sizeof(expectBust)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_ConsumeDrinks, expectConsume, sizeof(expectConsume)) ||
         !VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_FadeBGMVolume, expectFadeVol, sizeof(expectFadeVol)) ||
@@ -1165,6 +1248,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     ok &= installHook("Bust",              GameRVA::DrinkerStatus_Bust,              &Hook_Bust,              reinterpret_cast<void**>(&g_Orig_Bust));
     ok &= installHook("Reset",             GameRVA::DrinkerStatus_Reset,             &Hook_Reset,             reinterpret_cast<void**>(&g_Orig_Reset));
     ok &= installHook("RefreshBGM",        GameRVA::AudioDirector_RefreshBGM,        &Hook_RefreshBGM,        reinterpret_cast<void**>(&g_Orig_RefreshBGM));
+    ok &= installHook("ClearBGM",          GameRVA::AudioSubsystem_ClearBGM,         &Hook_ClearBGM,          reinterpret_cast<void**>(&g_Orig_ClearBGM));
     ok &= installHook("SetBGM",            GameRVA::AudioSubsystem_SetBGM,           &Hook_SetBGM,            reinterpret_cast<void**>(&g_Orig_SetBGM));
     ok &= installHook("SetBGMPaused",      GameRVA::AudioSubsystem_SetBGMPaused,     &Hook_SetBGMPaused,      reinterpret_cast<void**>(&g_Orig_SetBGMPaused));
     ok &= installHook("FadeBGMVolume",     GameRVA::AudioSubsystem_FadeBGMVolume,    &Hook_FadeBGMVolume,     reinterpret_cast<void**>(&g_Orig_FadeBGMVolume));
@@ -1173,7 +1257,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     ok &= installHook("SettingResetDef",   GameRVA::SettingMenu_ResetCurrentTab,     &Hook_SettingResetDefaults, reinterpret_cast<void**>(&g_Orig_SettingResetDefaults));
 
     if (ok && MH_EnableHook(MH_ALL_HOOKS) == MH_OK) {
-        LogMsg("All 12 gameplay/settings hooks enabled!");
+        LogMsg("All 13 gameplay/settings hooks enabled!");
         g_WatchdogRunning.store(true);
         g_WatchdogThread = std::thread(WatchdogLoop);
     }
