@@ -128,12 +128,13 @@ namespace Offsets {
     constexpr uintptr_t Status_AlcoholMax                 = 0x12C;
     constexpr uintptr_t Status_OwnerDrinkerWeak           = 0x1C8;
 
-    // UBCS_AudioDirector_MainGame (verified in 0x144D49B90..0x144D49E50)
+    // UBCS_AudioDirector_MainGame (verified in 0x144D49B90..0x144D49E50 & 0x144DA75A0)
     constexpr uintptr_t Director_MainGameWeak             = 0x3B0;
     constexpr uintptr_t Director_SearchModeWeak           = 0x3B8;
     constexpr uintptr_t Director_IsBattleBgmPlaying       = 0x3E0; // 1 = active battle BGM, 0 = SearchMode/lobby/none
     constexpr uintptr_t Director_IsActiveVTable           = 0x2E8;
-    constexpr uintptr_t MainGameDir_PlayerDrinker         = 0xB8;  // ABCS_Drinker_Player*
+    constexpr uintptr_t MainGameDir_DrinkerSlot0          = 0xB0;  // ABCS_Drinker_Player* (YOU)
+    constexpr uintptr_t MainGameDir_DrinkerSlot1          = 0xB8;  // Opponent Drinker* (FEMME)
     constexpr uintptr_t Drinker_StatusComp                = 0x340; // UBCS_DrinkerStatusComponent*
 
     // UBCS_UserSettingsSubsystem
@@ -593,11 +594,18 @@ static void TryCachePlayerStatusFromAudioDirector(void* audioDir) {
     __try {
         void* mgDir = g_FnWeakGet(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(audioDir) + Offsets::Director_MainGameWeak));
         if (!mgDir || !IsUObjectAlive(mgDir)) return;
-        void* playerDrinker = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgDir) + Offsets::MainGameDir_PlayerDrinker);
-        if (!playerDrinker || !IsUObjectAlive(playerDrinker)) return;
-        void* statusComp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(playerDrinker) + Offsets::Drinker_StatusComp);
-        if (statusComp && IsUObjectAlive(statusComp)) {
-            g_PlayerStatusComp.store(statusComp);
+
+        // Check both drinker slots and strictly verify ABCS_Drinker_Player so opponent (FEMME) is NEVER cached!
+        const uintptr_t slots[] = { Offsets::MainGameDir_DrinkerSlot0, Offsets::MainGameDir_DrinkerSlot1 };
+        for (uintptr_t off : slots) {
+            void* drinker = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(mgDir) + off);
+            if (drinker && IsUObjectAlive(drinker) && IsPlayerDrinkerActor(drinker)) {
+                void* statusComp = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(drinker) + Offsets::Drinker_StatusComp);
+                if (statusComp && IsUObjectAlive(statusComp)) {
+                    g_PlayerStatusComp.store(statusComp);
+                    return;
+                }
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
@@ -639,7 +647,7 @@ static void EvaluatePlayerStatus(void* statusComp, const char* trigger, bool onG
     int32_t maxVal = 100;
     bool haveComp = false;
 
-    if (statusComp && IsUObjectAlive(statusComp)) {
+    if (statusComp && IsUObjectAlive(statusComp) && IsPlayerStatusComponent(statusComp)) {
         const uintptr_t base = reinterpret_cast<uintptr_t>(statusComp);
         bBusted = (*reinterpret_cast<const uint8_t*>(base + Offsets::Status_bBusted)) != 0;
         cur = *reinterpret_cast<const int32_t*>(base + Offsets::Status_AlcoholCurrent);
