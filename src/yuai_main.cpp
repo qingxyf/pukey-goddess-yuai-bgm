@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -79,41 +80,44 @@ static std::wstring ResolveIniPath() {
 }
 
 // ============================================================================
-// 2. PUKEY_GODDESS_SHOT_TRICK (UE 5.8 CL-58902052) Verified RVAs & Offsets
+// 2. PUKEY_GODDESS_SHOT_TRICK (UE 5.8) Dynamic Runtime Resolver & Offsets
+//    All function & global addresses are resolved via AOB signatures + UE5
+//    reflection tables at startup (no hardcoded RVAs -> survives game patches!)
 // ============================================================================
-namespace GameRVA {
+struct ResolvedGameAddrs {
     // Globals
-    constexpr uintptr_t GUObjectArray_Objects             = 0x8916980;
-    constexpr uintptr_t GUObjectArray_NumElements         = 0x8916988;
+    uintptr_t GUObjectArray_Objects             = 0;
+    uintptr_t GUObjectArray_NumElements         = 0;
 
     // Engine Helpers
-    constexpr uintptr_t IFileManager_Get                  = 0x11B0620;
-    constexpr uintptr_t FWeakObjectPtr_Get                = 0x1503B20;
-    constexpr uintptr_t ABCS_Drinker_Player_StaticClass   = 0x4CE99E0;
+    uintptr_t IFileManager_Get                  = 0;
+    uintptr_t FWeakObjectPtr_Get                = 0;
+    uintptr_t ABCS_Drinker_Player_StaticClass   = 0;
 
     // UBCS_DrinkerStatusComponent
-    constexpr uintptr_t DrinkerStatus_ConsumeDrinks       = 0x4DA7670; // Inlines SetCurrentAlcohol & Bust!
-    constexpr uintptr_t DrinkerStatus_SetCurrentAlcohol   = 0x4DA8B30;
-    constexpr uintptr_t DrinkerStatus_SetAlcoholMax       = 0x4DA8AC0;
-    constexpr uintptr_t DrinkerStatus_Bust                = 0x4DA7380;
-    constexpr uintptr_t DrinkerStatus_Reset               = 0x4DA89B0;
+    uintptr_t DrinkerStatus_ConsumeDrinks       = 0; // Inlines SetCurrentAlcohol & Bust!
+    uintptr_t DrinkerStatus_SetCurrentAlcohol   = 0;
+    uintptr_t DrinkerStatus_SetAlcoholMax       = 0;
+    uintptr_t DrinkerStatus_Bust                = 0;
+    uintptr_t DrinkerStatus_Reset               = 0;
 
     // UBCS_AudioDirector_MainGame
-    constexpr uintptr_t AudioDirector_RefreshBGM          = 0x4D49B90;
+    uintptr_t AudioDirector_RefreshBGM          = 0;
 
     // UBCS_AudioSubsystem
-    constexpr uintptr_t AudioSubsystem_ClearBGM           = 0x4D4AB70;
-    constexpr uintptr_t AudioSubsystem_SetBGM             = 0x4D4D200;
-    constexpr uintptr_t AudioSubsystem_SetBGMPaused       = 0x4D4D480;
-    constexpr uintptr_t AudioSubsystem_FadeBGMVolume      = 0x4D4D5E0;
-    constexpr uintptr_t AudioSubsystem_StopAllBGM         = 0x4D4D890;
+    uintptr_t AudioSubsystem_ClearBGM           = 0;
+    uintptr_t AudioSubsystem_SetBGM             = 0;
+    uintptr_t AudioSubsystem_SetBGMPaused       = 0;
+    uintptr_t AudioSubsystem_FadeBGMVolume      = 0;
+    uintptr_t AudioSubsystem_StopAllBGM         = 0;
 
     // UBCS_UserSettingsSubsystem & UBCS_SettingMenuWidget
-    constexpr uintptr_t UserSettings_ApplySoundVolumes    = 0x4DBA7E0;
-    constexpr uintptr_t SettingMenu_Decide                = 0x4E74410;
-    constexpr uintptr_t SettingMenu_GetCurrentTab         = 0x4E745F0;
-    constexpr uintptr_t SettingMenu_ResetCurrentTab       = 0x4E77600;
-}
+    uintptr_t UserSettings_ApplySoundVolumes    = 0;
+    uintptr_t SettingMenu_GetCurrentTab         = 0;
+    uintptr_t SettingMenu_ResetCurrentTab       = 0;
+};
+
+static ResolvedGameAddrs g_Addr{};
 
 namespace Offsets {
     // UObject
@@ -229,13 +233,13 @@ static std::atomic<bool>  g_WatchdogRunning{ false };
 static std::thread        g_WatchdogThread;
 
 static bool IsUObjectAlive(void* obj) {
-    if (!obj || g_Base == 0) return false;
+    if (!obj || g_Addr.GUObjectArray_Objects == 0 || g_Addr.GUObjectArray_NumElements == 0) return false;
     __try {
         int32_t idx = *reinterpret_cast<const int32_t*>(reinterpret_cast<uintptr_t>(obj) + Offsets::UObject_InternalIndex);
-        int32_t maxElems = *reinterpret_cast<const int32_t*>(g_Base + GameRVA::GUObjectArray_NumElements);
+        int32_t maxElems = *reinterpret_cast<const int32_t*>(g_Addr.GUObjectArray_NumElements);
         if (idx < 0 || idx >= maxElems) return false;
 
-        uintptr_t** chunks = *reinterpret_cast<uintptr_t***>(g_Base + GameRVA::GUObjectArray_Objects);
+        uintptr_t** chunks = *reinterpret_cast<uintptr_t***>(g_Addr.GUObjectArray_Objects);
         if (!chunks) return false;
         uintptr_t* chunk = chunks[static_cast<uint32_t>(idx) >> 16];
         if (!chunk) return false;
@@ -1155,18 +1159,271 @@ static void WatchdogLoop() {
 }
 
 // ============================================================================
-// 7. Mod Initialization & Lifecycle
+// 7. Dynamic Runtime AOB + UE5 Reflection Resolver & Mod Initialization
 // ============================================================================
-static bool VerifyExpectedBytes(uintptr_t addr, const uint8_t* expected, size_t len) {
+struct PeSectionSpan {
+    const uint8_t* ptr = nullptr;
+    size_t size = 0;
+};
+
+static bool GetPeSectionSpan(uintptr_t moduleBase, const char* secName, PeSectionSpan& out) {
+    out = {};
+    if (!moduleBase) return false;
     __try {
-        const auto* ptr = reinterpret_cast<const uint8_t*>(addr);
-        for (size_t i = 0; i < len; ++i) {
-            if (ptr[i] != expected[i]) return false;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(moduleBase);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(moduleBase + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        const auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if (std::strncmp(reinterpret_cast<const char*>(sec[i].Name), secName, 8) == 0) {
+                const size_t sz = (sec[i].Misc.VirtualSize > 0) ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+                out.ptr = reinterpret_cast<const uint8_t*>(moduleBase + sec[i].VirtualAddress);
+                out.size = sz;
+                return (out.ptr != nullptr && out.size > 0);
+            }
         }
-        return true;
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static size_t ScanAobSpanSeh(const uint8_t* data, size_t size,
+                             const uint8_t* bytes, const uint8_t* mask, size_t patLen,
+                             size_t bestStart, size_t bestLen, uintptr_t* outFound) {
+    *outFound = 0;
+    const uint8_t* anchor = bytes + bestStart;
+    const uint8_t firstByte = anchor[0];
+    const size_t endLimit = size - patLen;
+    size_t matchCount = 0;
+
+    __try {
+        size_t pos = bestStart;
+        const size_t maxAnchorPos = endLimit + bestStart;
+        while (pos <= maxAnchorPos) {
+            const void* hit = std::memchr(data + pos, firstByte, maxAnchorPos - pos + 1);
+            if (!hit) break;
+            const size_t hitOff = static_cast<const uint8_t*>(hit) - data;
+            const size_t st = hitOff - bestStart;
+            if (std::memcmp(data + hitOff, anchor, bestLen) == 0) {
+                bool ok = true;
+                for (size_t i = 0; i < patLen; ++i) {
+                    if (mask[i] && data[st + i] != bytes[i]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    *outFound = reinterpret_cast<uintptr_t>(data + st);
+                    ++matchCount;
+                    if (matchCount > 1) break;
+                }
+            }
+            pos = hitOff + 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outFound = 0;
+        return 0;
+    }
+    return matchCount;
+}
+
+static uintptr_t FindUniqueAob(const PeSectionSpan& span, const char* pattern, const char* label) {
+    if (!span.ptr || span.size == 0 || !pattern) return 0;
+
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> mask;
+    bytes.reserve(64);
+    mask.reserve(64);
+
+    const char* p = pattern;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        if (*p == '?') {
+            bytes.push_back(0);
+            mask.push_back(0);
+            while (*p == '?') ++p;
+        } else {
+            auto hexVal = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
+            };
+            int hi = hexVal(p[0]);
+            int lo = p[1] ? hexVal(p[1]) : -1;
+            if (hi < 0 || lo < 0) return 0;
+            bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+            mask.push_back(1);
+            p += 2;
+        }
+    }
+
+    const size_t patLen = bytes.size();
+    if (patLen == 0 || patLen > span.size) return 0;
+
+    // Pick longest contiguous non-wildcard run for fast memchr+memcmp scanning
+    size_t bestStart = 0, bestLen = 0, curStart = 0, curLen = 0;
+    for (size_t i = 0; i < patLen; ++i) {
+        if (mask[i]) {
+            if (curLen == 0) curStart = i;
+            ++curLen;
+            if (curLen > bestLen) {
+                bestStart = curStart;
+                bestLen = curLen;
+            }
+        } else {
+            curLen = 0;
+        }
+    }
+    if (bestLen == 0) return 0;
+
+    uintptr_t found = 0;
+    const size_t matchCount = ScanAobSpanSeh(span.ptr, span.size, bytes.data(), mask.data(), patLen, bestStart, bestLen, &found);
+    if (matchCount != 1) {
+        LogMsg("ERROR: AOB '%s' matched %zu times (expected 1)", label, matchCount);
+        return 0;
+    }
+    return found;
+}
+
+static uintptr_t ResolveRel32Safe(uintptr_t instrAddr, size_t dispOffset, size_t instrLen) {
+    if (!instrAddr) return 0;
+    __try {
+        int32_t disp = *reinterpret_cast<const int32_t*>(instrAddr + dispOffset);
+        return static_cast<uintptr_t>(static_cast<intptr_t>(instrAddr + instrLen) + static_cast<intptr_t>(disp));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static uintptr_t FindPlayerStaticClassFromRdata(const PeSectionSpan& textSpan, const PeSectionSpan& rdataSpan) {
+    if (!textSpan.ptr || !rdataSpan.ptr) return 0;
+    const wchar_t targetName[] = L"ABCS_Drinker_Player";
+    const size_t needleBytes = sizeof(targetName); // includes trailing L'\0'
+
+    __try {
+        uintptr_t strVa = 0;
+        const uint8_t* p = rdataSpan.ptr;
+        const size_t limit = (rdataSpan.size >= needleBytes) ? (rdataSpan.size - needleBytes) : 0;
+        for (size_t off = 0; off <= limit; off += 2) {
+            if (p[off] == 'A' && p[off + 1] == 0 && std::memcmp(p + off, targetName, needleBytes) == 0) {
+                // Ensure preceding UTF-16 code unit is null or non-identifier so we match exact name
+                if (off < 2 || (p[off - 2] == 0 && p[off - 1] == 0)) {
+                    strVa = reinterpret_cast<uintptr_t>(p + off);
+                    break;
+                }
+            }
+        }
+        if (!strVa) return 0;
+
+        // Locate FClassRegisterCompiledInInfo { UClass* (*StaticClassFn)(), const TCHAR* Name, ... } in .rdata
+        const uintptr_t textLo = reinterpret_cast<uintptr_t>(textSpan.ptr);
+        const uintptr_t textHi = textLo + textSpan.size;
+        for (size_t off = 8; off + 8 <= rdataSpan.size; off += 8) {
+            if (*reinterpret_cast<const uintptr_t*>(p + off) == strVa) {
+                uintptr_t fnPtr = *reinterpret_cast<const uintptr_t*>(p + off - 8);
+                if (fnPtr >= textLo && fnPtr < textHi) {
+                    return fnPtr;
+                }
+            }
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool ResolveAllGameAddrs(uintptr_t base, ResolvedGameAddrs& out) {
+    out = {};
+    PeSectionSpan textSpan{}, rdataSpan{};
+    if (!GetPeSectionSpan(base, ".text", textSpan) || !GetPeSectionSpan(base, ".rdata", rdataSpan)) {
+        LogMsg("ERROR: Failed to locate .text / .rdata sections.");
+        return false;
+    }
+
+    // 1. Resolve all 14 core gameplay/audio/UI functions via 1-of-1 RIP-masked AOB signatures
+    out.DrinkerStatus_ConsumeDrinks     = FindUniqueAob(textSpan, "44 88 4C 24 20 4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1", "ConsumeDrinks");
+    out.DrinkerStatus_Bust              = FindUniqueAob(textSpan, "48 89 5C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B D9 C6 81 20 01 00 00 01 48 81 C1 C8 01 00 00 E8 ?? ?? ?? ?? 48 8B F0", "Bust");
+    out.DrinkerStatus_Reset             = FindUniqueAob(textSpan, "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 33 ED C7 81 88 01 00 00 01 00 00 00 48 8D B9 38 01 00 00", "Reset");
+    out.DrinkerStatus_SetAlcoholMax     = FindUniqueAob(textSpan, "40 53 48 83 EC 20 33 C0 48 8B D9 85 D2 0F 48 D0 89 91 2C 01 00 00 85 D2 7E 20 66 0F 6E 89 24 01 00 00", "SetAlcoholMax");
+    out.DrinkerStatus_SetCurrentAlcohol = FindUniqueAob(textSpan, "40 53 48 83 EC 20 8B 81 24 01 00 00 48 8B D9 89 81 28 01 00 00 33 C0 85 D2 0F 4F C2 89 81 24 01 00 00 45 84 C0", "SetCurrentAlcohol");
+
+    out.AudioDirector_RefreshBGM        = FindUniqueAob(textSpan, "40 56 57 41 54 41 56 48 83 EC 48 48 8B F9 E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 8D 8F B8 03 00 00", "RefreshBGM");
+    out.AudioSubsystem_ClearBGM         = FindUniqueAob(textSpan, "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 4C 89 74 24 20 41 57 48 83 EC 50 0F 29 74 24 40 48 8B D9 0F B6 CA 0F 28 F2 49 8B F1 84 D2 74 40", "ClearBGM");
+    out.AudioSubsystem_SetBGM           = FindUniqueAob(textSpan, "48 89 5C 24 20 57 48 83 EC 60 49 8B F8 48 8B D9 44 0F B6 C2 48 85 FF 0F 85 ?? ?? 00 00 0F 29 74 24 50 F3 41 0F 10 71 04", "SetBGM");
+    out.AudioSubsystem_SetBGMPaused     = FindUniqueAob(textSpan, "48 89 74 24 18 57 48 83 EC 20 0F B6 F2 48 8B F9 38 91 6C 01 00 00 0F 84 ?? ?? 00 00 48 8D 4C 24 30 48 89 5C 24 38", "SetBGMPaused");
+    out.AudioSubsystem_FadeBGMVolume    = FindUniqueAob(textSpan, "48 8B C4 53 55 57 41 54 48 81 EC 88 00 00 00 80 3D ?? ?? ?? ?? 00 48 8B D9 0F 29 70 C8 0F 28 F1 44 0F 29 40 A8 45 0F 57", "FadeBGMVolume");
+    out.AudioSubsystem_StopAllBGM       = FindUniqueAob(textSpan, "40 53 48 83 EC 50 33 C0 0F 29 74 24 40 0F 29 7C 24 30 0F 28 F1 0F 57 FF 48 89 41 48 F3 0F 5F F7 48 89 41 60 48 8B D9 48 89 41 68", "StopAllBGM");
+
+    out.UserSettings_ApplySoundVolumes  = FindUniqueAob(textSpan, "48 89 5C 24 20 57 48 83 EC 60 0F 10 02 48 8B FA 48 8B D9 0F 11 41 58 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? 00 00 48 8B C8", "ApplySoundVolumes");
+    out.SettingMenu_GetCurrentTab       = FindUniqueAob(textSpan, "40 53 48 83 EC 20 48 8B 89 30 04 00 00 33 DB 48 85 C9 74 07 E8 ?? ?? ?? ?? EB 02 8B C3 BA 02 00 00 00 3B C2 0F 4C D0", "GetCurrentTab");
+    out.SettingMenu_ResetCurrentTab     = FindUniqueAob(textSpan, "40 57 48 83 EC 20 48 8B B9 D8 05 00 00 48 85 FF 74 43 48 8B 89 30 04 00 00 48 89 5C 24 30 33 DB 48 85 C9 74 07 E8", "ResetCurrentTab");
+
+    // 2. Extract FWeakObjectPtr::Get directly from RefreshBGM (+0x2D: call FWeakObjectPtr::Get)
+    if (out.AudioDirector_RefreshBGM) {
+        PeSectionSpan refSpan{ reinterpret_cast<const uint8_t*>(out.AudioDirector_RefreshBGM), 0x60 };
+        uintptr_t site = FindUniqueAob(refSpan, "48 8D 8F B8 03 00 00 4C 8B E0 E8", "FWeakObjectPtr_Get_Call");
+        if (site) {
+            out.FWeakObjectPtr_Get = ResolveRel32Safe(site + 10, 1, 5);
+        }
+    }
+
+    // 3. Extract GUObjectArray_NumElements & GUObjectArray_Objects directly from SetBGM
+    if (out.AudioSubsystem_SetBGM) {
+        PeSectionSpan setSpan{ reinterpret_cast<const uint8_t*>(out.AudioSubsystem_SetBGM), 0x200 };
+        uintptr_t site = FindUniqueAob(setSpan, "8B 47 0C 3B 05 ?? ?? ?? ?? 7D ?? 8B C8 0F B7 C0 48 C1 E9 10 48 8D 14 40 48 8B 05", "GUObjectArray_Ref");
+        if (site) {
+            out.GUObjectArray_NumElements = ResolveRel32Safe(site + 3, 2, 6);
+            out.GUObjectArray_Objects     = ResolveRel32Safe(site + 24, 3, 7);
+        }
+    }
+
+    // 4. Resolve ABCS_Drinker_Player::StaticClass from UE5 .rdata reflection table
+    out.ABCS_Drinker_Player_StaticClass = FindPlayerStaticClassFromRdata(textSpan, rdataSpan);
+
+    // 5. Resolve IFileManager::Get() (optional: used only for PAK MiSans font; falls back to Windows font if missing)
+    uintptr_t fmCaller = FindUniqueAob(textSpan, "49 8B DF 40 32 F6 4C 89 64 24 30 4C 89 64 24 38 E8 ?? ?? ?? ?? 48 8B C8 45 33 C0 48 8B D3 48 8B 00 FF 50 18 48 8B D8 48 85 C0 74 20", "IFileManager_Get_Caller");
+    if (fmCaller) {
+        out.IFileManager_Get = ResolveRel32Safe(fmCaller + 16, 1, 5);
+    }
+
+    const bool coreOk =
+        out.GUObjectArray_Objects &&
+        out.GUObjectArray_NumElements &&
+        out.FWeakObjectPtr_Get &&
+        out.ABCS_Drinker_Player_StaticClass &&
+        out.DrinkerStatus_ConsumeDrinks &&
+        out.DrinkerStatus_SetCurrentAlcohol &&
+        out.DrinkerStatus_SetAlcoholMax &&
+        out.DrinkerStatus_Bust &&
+        out.DrinkerStatus_Reset &&
+        out.AudioDirector_RefreshBGM &&
+        out.AudioSubsystem_ClearBGM &&
+        out.AudioSubsystem_SetBGM &&
+        out.AudioSubsystem_SetBGMPaused &&
+        out.AudioSubsystem_FadeBGMVolume &&
+        out.AudioSubsystem_StopAllBGM &&
+        out.UserSettings_ApplySoundVolumes &&
+        out.SettingMenu_GetCurrentTab &&
+        out.SettingMenu_ResetCurrentTab;
+
+    LogMsg("Resolved RVAs: GUObj=0x%llX/+8 Weak=0x%llX PlayerCls=0x%llX FM=0x%llX",
+        static_cast<unsigned long long>(out.GUObjectArray_Objects ? out.GUObjectArray_Objects - base : 0),
+        static_cast<unsigned long long>(out.FWeakObjectPtr_Get ? out.FWeakObjectPtr_Get - base : 0),
+        static_cast<unsigned long long>(out.ABCS_Drinker_Player_StaticClass ? out.ABCS_Drinker_Player_StaticClass - base : 0),
+        static_cast<unsigned long long>(out.IFileManager_Get ? out.IFileManager_Get - base : 0));
+    LogMsg("Resolved Hooks: Consume=0x%llX Bust=0x%llX Refresh=0x%llX Clear=0x%llX SetBGM=0x%llX ApplyVol=0x%llX",
+        static_cast<unsigned long long>(out.DrinkerStatus_ConsumeDrinks ? out.DrinkerStatus_ConsumeDrinks - base : 0),
+        static_cast<unsigned long long>(out.DrinkerStatus_Bust ? out.DrinkerStatus_Bust - base : 0),
+        static_cast<unsigned long long>(out.AudioDirector_RefreshBGM ? out.AudioDirector_RefreshBGM - base : 0),
+        static_cast<unsigned long long>(out.AudioSubsystem_ClearBGM ? out.AudioSubsystem_ClearBGM - base : 0),
+        static_cast<unsigned long long>(out.AudioSubsystem_SetBGM ? out.AudioSubsystem_SetBGM - base : 0),
+        static_cast<unsigned long long>(out.UserSettings_ApplySoundVolumes ? out.UserSettings_ApplySoundVolumes - base : 0));
+
+    return coreOk;
 }
 
 static bool IsTargetGameProcess() {
@@ -1190,33 +1447,20 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         LoadSettingsFromIni(g_Settings, g_IniPath);
     }
 
-    LogMsg("=== yuai.asi v2.2.4 Starting ===");
+    LogMsg("=== yuai.asi v2.3.0 Starting (Dynamic AOB Resolver) ===");
 
     g_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_Base) return 0;
 
-    // Verify binary prologues safely before hooking
-    const uint8_t expectClearBGM[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10 };
-    const uint8_t expectSetBGM[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
-    const uint8_t expectBust[]     = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
-    const uint8_t expectConsume[]  = { 0x44, 0x88, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18 };
-    const uint8_t expectFadeVol[]  = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x57, 0x41, 0x54 };
-    const uint8_t expectAppVol[]   = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x60 };
-
-    if (!VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_ClearBGM, expectClearBGM, sizeof(expectClearBGM)) ||
-        !VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_SetBGM, expectSetBGM, sizeof(expectSetBGM)) ||
-        !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_Bust, expectBust, sizeof(expectBust)) ||
-        !VerifyExpectedBytes(g_Base + GameRVA::DrinkerStatus_ConsumeDrinks, expectConsume, sizeof(expectConsume)) ||
-        !VerifyExpectedBytes(g_Base + GameRVA::AudioSubsystem_FadeBGMVolume, expectFadeVol, sizeof(expectFadeVol)) ||
-        !VerifyExpectedBytes(g_Base + GameRVA::UserSettings_ApplySoundVolumes, expectAppVol, sizeof(expectAppVol))) {
-        LogMsg("ERROR: Binary prologue mismatch! Game may have updated; aborting hooks safely.");
+    if (!ResolveAllGameAddrs(g_Base, g_Addr)) {
+        LogMsg("ERROR: One or more dynamic signatures failed to resolve; aborting hooks safely.");
         return 0;
     }
 
-    g_FnGetFileManager    = reinterpret_cast<FnGetFileManager>(g_Base + GameRVA::IFileManager_Get);
-    g_FnWeakGet           = reinterpret_cast<FnWeakGet>(g_Base + GameRVA::FWeakObjectPtr_Get);
-    g_FnPlayerStaticClass = reinterpret_cast<FnStaticClass>(g_Base + GameRVA::ABCS_Drinker_Player_StaticClass);
-    g_FnGetCurrentTab     = reinterpret_cast<FnGetCurrentTab>(g_Base + GameRVA::SettingMenu_GetCurrentTab);
+    g_FnGetFileManager    = reinterpret_cast<FnGetFileManager>(g_Addr.IFileManager_Get);
+    g_FnWeakGet           = reinterpret_cast<FnWeakGet>(g_Addr.FWeakObjectPtr_Get);
+    g_FnPlayerStaticClass = reinterpret_cast<FnStaticClass>(g_Addr.ABCS_Drinker_Player_StaticClass);
+    g_FnGetCurrentTab     = reinterpret_cast<FnGetCurrentTab>(g_Addr.SettingMenu_GetCurrentTab);
 
     {
         ModSettings snap;
@@ -1231,8 +1475,8 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         return 0;
     }
 
-    auto installHook = [](const char* name, uintptr_t rva, void* detour, void** orig) -> bool {
-        void* target = reinterpret_cast<void*>(g_Base + rva);
+    auto installHook = [](const char* name, uintptr_t targetAddr, void* detour, void** orig) -> bool {
+        void* target = reinterpret_cast<void*>(targetAddr);
         MH_STATUS st = MH_CreateHook(target, detour, orig);
         if (st != MH_OK) {
             LogMsg("ERROR: MH_CreateHook(%s) failed: %d", name, st);
@@ -1242,19 +1486,19 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     };
 
     bool ok = true;
-    ok &= installHook("ConsumeDrinks",     GameRVA::DrinkerStatus_ConsumeDrinks,     &Hook_ConsumeDrinks,     reinterpret_cast<void**>(&g_Orig_ConsumeDrinks));
-    ok &= installHook("SetCurrentAlcohol", GameRVA::DrinkerStatus_SetCurrentAlcohol, &Hook_SetCurrentAlcohol, reinterpret_cast<void**>(&g_Orig_SetCurrentAlcohol));
-    ok &= installHook("SetAlcoholMax",     GameRVA::DrinkerStatus_SetAlcoholMax,     &Hook_SetAlcoholMax,     reinterpret_cast<void**>(&g_Orig_SetAlcoholMax));
-    ok &= installHook("Bust",              GameRVA::DrinkerStatus_Bust,              &Hook_Bust,              reinterpret_cast<void**>(&g_Orig_Bust));
-    ok &= installHook("Reset",             GameRVA::DrinkerStatus_Reset,             &Hook_Reset,             reinterpret_cast<void**>(&g_Orig_Reset));
-    ok &= installHook("RefreshBGM",        GameRVA::AudioDirector_RefreshBGM,        &Hook_RefreshBGM,        reinterpret_cast<void**>(&g_Orig_RefreshBGM));
-    ok &= installHook("ClearBGM",          GameRVA::AudioSubsystem_ClearBGM,         &Hook_ClearBGM,          reinterpret_cast<void**>(&g_Orig_ClearBGM));
-    ok &= installHook("SetBGM",            GameRVA::AudioSubsystem_SetBGM,           &Hook_SetBGM,            reinterpret_cast<void**>(&g_Orig_SetBGM));
-    ok &= installHook("SetBGMPaused",      GameRVA::AudioSubsystem_SetBGMPaused,     &Hook_SetBGMPaused,      reinterpret_cast<void**>(&g_Orig_SetBGMPaused));
-    ok &= installHook("FadeBGMVolume",     GameRVA::AudioSubsystem_FadeBGMVolume,    &Hook_FadeBGMVolume,     reinterpret_cast<void**>(&g_Orig_FadeBGMVolume));
-    ok &= installHook("StopAllBGM",        GameRVA::AudioSubsystem_StopAllBGM,       &Hook_StopAllBGM,        reinterpret_cast<void**>(&g_Orig_StopAllBGM));
-    ok &= installHook("ApplySoundVolumes", GameRVA::UserSettings_ApplySoundVolumes,  &Hook_ApplySoundVolumes, reinterpret_cast<void**>(&g_Orig_ApplySoundVolumes));
-    ok &= installHook("SettingResetDef",   GameRVA::SettingMenu_ResetCurrentTab,     &Hook_SettingResetDefaults, reinterpret_cast<void**>(&g_Orig_SettingResetDefaults));
+    ok &= installHook("ConsumeDrinks",     g_Addr.DrinkerStatus_ConsumeDrinks,     &Hook_ConsumeDrinks,     reinterpret_cast<void**>(&g_Orig_ConsumeDrinks));
+    ok &= installHook("SetCurrentAlcohol", g_Addr.DrinkerStatus_SetCurrentAlcohol, &Hook_SetCurrentAlcohol, reinterpret_cast<void**>(&g_Orig_SetCurrentAlcohol));
+    ok &= installHook("SetAlcoholMax",     g_Addr.DrinkerStatus_SetAlcoholMax,     &Hook_SetAlcoholMax,     reinterpret_cast<void**>(&g_Orig_SetAlcoholMax));
+    ok &= installHook("Bust",              g_Addr.DrinkerStatus_Bust,              &Hook_Bust,              reinterpret_cast<void**>(&g_Orig_Bust));
+    ok &= installHook("Reset",             g_Addr.DrinkerStatus_Reset,             &Hook_Reset,             reinterpret_cast<void**>(&g_Orig_Reset));
+    ok &= installHook("RefreshBGM",        g_Addr.AudioDirector_RefreshBGM,        &Hook_RefreshBGM,        reinterpret_cast<void**>(&g_Orig_RefreshBGM));
+    ok &= installHook("ClearBGM",          g_Addr.AudioSubsystem_ClearBGM,         &Hook_ClearBGM,          reinterpret_cast<void**>(&g_Orig_ClearBGM));
+    ok &= installHook("SetBGM",            g_Addr.AudioSubsystem_SetBGM,           &Hook_SetBGM,            reinterpret_cast<void**>(&g_Orig_SetBGM));
+    ok &= installHook("SetBGMPaused",      g_Addr.AudioSubsystem_SetBGMPaused,     &Hook_SetBGMPaused,      reinterpret_cast<void**>(&g_Orig_SetBGMPaused));
+    ok &= installHook("FadeBGMVolume",     g_Addr.AudioSubsystem_FadeBGMVolume,    &Hook_FadeBGMVolume,     reinterpret_cast<void**>(&g_Orig_FadeBGMVolume));
+    ok &= installHook("StopAllBGM",        g_Addr.AudioSubsystem_StopAllBGM,       &Hook_StopAllBGM,        reinterpret_cast<void**>(&g_Orig_StopAllBGM));
+    ok &= installHook("ApplySoundVolumes", g_Addr.UserSettings_ApplySoundVolumes,  &Hook_ApplySoundVolumes, reinterpret_cast<void**>(&g_Orig_ApplySoundVolumes));
+    ok &= installHook("SettingResetDef",   g_Addr.SettingMenu_ResetCurrentTab,     &Hook_SettingResetDefaults, reinterpret_cast<void**>(&g_Orig_SettingResetDefaults));
 
     if (ok && MH_EnableHook(MH_ALL_HOOKS) == MH_OK) {
         LogMsg("All 13 gameplay/settings hooks enabled!");
