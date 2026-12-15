@@ -121,8 +121,8 @@ static void OpenAudioFilePickerAsync(int slotIdx) {
                 dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
             }
             const COMDLG_FILTERSPEC filters[] = {
-                { L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma)", L"*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma" },
-                { L"MP3 / WAV / FLAC", L"*.mp3;*.wav;*.flac" },
+                { L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.mp4;*.webm)", L"*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.mp4;*.webm" },
+                { L"MP3 / WAV / FLAC / OGG", L"*.mp3;*.wav;*.flac;*.ogg" },
                 { L"\u6240\u6709\u6587\u4ef6 (*.*)", L"*.*" },
             };
             dlg->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
@@ -147,20 +147,20 @@ static void OpenAudioFilePickerAsync(int slotIdx) {
         }
 
         if (!dialogShown) {
-            wchar_t fileBuf[MAX_PATH]{};
+            std::vector<wchar_t> fileBuf(4096, L'\0');
             OPENFILENAMEW ofn{};
             ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = nullptr;
             ofn.lpstrFilter =
-                L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma)\0*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.wma\0"
+                L"\u5e38\u89c1\u97f3\u9891 (*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.mp4;*.webm)\0*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.wma;*.mp4;*.webm\0"
                 L"\u6240\u6709\u6587\u4ef6 (*.*)\0*.*\0\0";
-            ofn.lpstrFile = fileBuf;
-            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFile = fileBuf.data();
+            ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
             ofn.lpstrTitle = L"\u9009\u62e9\u672c\u5730\u97f3\u9891\u66ff\u6362 BGM";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
 
             if (GetOpenFileNameW(&ofn) && fileBuf[0] != L'\0') {
-                chosenPath = fileBuf;
+                chosenPath = fileBuf.data();
             }
         }
 
@@ -322,7 +322,10 @@ static void LoadBuiltInGameFont(float fontPx) {
                     "\u5173\u7fbd\u4e4b\u6b4c\u6b7b\u4ea1\u65f6\u957f\u79d2"
                     "\u9608\u503c\u5f3a\u5ea6\u66f4\u6362\u9009\u66f2\u4e0a\u4f20\u8fd8\u539f"
                     "\u5de6\u952e\u53f3\u952e\u9009\u62e9\u672c\u5730\u97f3\u9891"
-                    "\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2\uff1a\u300c\u300d\u300a\u300b");
+                    "\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2\uff1a\u300c\u300d\u300a\u300b"
+                    "\u52a0\u8f7d\u89e3\u7801\u5931\u8d25\u4e0d\u652f\u6301\u6b64\u683c\u5f0f"
+                    "\u7f51\u6613\u4e91\u9177\u72d7\u97f3\u4e50\u52a0\u5bc6\u8bf7\u5148\u8f6c\u4e3a"
+                    "\u6587\u4ef6\u4e0d\u5b58\u5728\u6216\u65e0\u6cd5\u8bfb\u53d6\u4e3a\u7a7a\u635f\u574f\u8fc7\u5927\u5df2\u4f7f\u7528");
     builder.BuildRanges(&g_GlyphRanges);
 
     ImFontConfig cfg{};
@@ -668,14 +671,22 @@ static void RenderSoundSettingsRows(float drawW, float drawH) {
                 }
 
                 std::string dispUtf8 = WideToUtf8(GetDisplayNameForTrack(tr));
+                const bool hasErr = !tr.loadErrorUtf8.empty();
+                std::string shownText = hasErr ? ("[\u5931\u8d25] " + tr.loadErrorUtf8) : dispUtf8;
+                ImU32 nameCol = hasErr
+                    ? IM_COL32(255, 118, 98, 255)
+                    : (nameHovered ? IM_COL32(255, 165, 195, 255) : textCol);
                 dl->PushClipRect(ImVec2(nameX, ry), ImVec2(nameX + nameW, ry + rowH), true);
-                dl->AddText(ImVec2(nameX, textY), nameHovered ? IM_COL32(255, 165, 195, 255) : textCol, dispUtf8.c_str());
+                dl->AddText(ImVec2(nameX, textY), nameCol, shownText.c_str());
                 dl->PopClipRect();
 
                 if (nameHovered) {
                     ImGui::BeginTooltip();
                     ImGui::TextUnformatted(dispUtf8.c_str());
-                    ImGui::TextUnformatted("\u5de6\u952e\uff1a\u9009\u62e9\u672c\u5730\u97f3\u9891 (mp3 / wav / flac / m4a / ogg)");
+                    if (hasErr) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.48f, 0.38f, 1.0f), "\u52a0\u8f7d\u5931\u8d25\uff1a%s", tr.loadErrorUtf8.c_str());
+                    }
+                    ImGui::TextUnformatted("\u5de6\u952e\uff1a\u9009\u62e9\u672c\u5730\u97f3\u9891 (mp3 / wav / flac / ogg / m4a / mp4)");
                     ImGui::TextUnformatted("\u53f3\u952e\uff1a\u6062\u590d\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2");
                     ImGui::EndTooltip();
                 }

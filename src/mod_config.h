@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "resource.h"
 
@@ -19,6 +20,7 @@ struct TrackSlotConfig {
     int resourceId = IDR_BGM_FULL;
     std::wstring defaultDisplayName;
     std::wstring customFilePath; // Empty = use embedded resource
+    std::string loadErrorUtf8;   // Runtime-only: non-empty if custom file failed to decode/load
     int thresholdPercent = 100;  // For slots 0..2: 5..100%; for slot 3 (death): duration in seconds (5..60)
     float volumeDb = -5.0f;      // -24.0 .. +6.0
     bool enabled = true;
@@ -37,6 +39,7 @@ struct ModSettings {
         tracks[0].resourceId = IDR_BGM_FULL;
         tracks[0].defaultDisplayName = L"\u670b\u53cb\u7684\u9152 DJ"; // 朋友的酒 DJ
         tracks[0].customFilePath.clear();
+        tracks[0].loadErrorUtf8.clear();
         tracks[0].thresholdPercent = 100;
         tracks[0].volumeDb = -5.0f;
         tracks[0].enabled = true;
@@ -44,6 +47,7 @@ struct ModSettings {
         tracks[1].resourceId = IDR_BGM_MID;
         tracks[1].defaultDisplayName = L"AIZO";
         tracks[1].customFilePath.clear();
+        tracks[1].loadErrorUtf8.clear();
         tracks[1].thresholdPercent = 50;
         tracks[1].volumeDb = -5.0f;
         tracks[1].enabled = true;
@@ -51,6 +55,7 @@ struct ModSettings {
         tracks[2].resourceId = IDR_BGM_LOW;
         tracks[2].defaultDisplayName = L"\u96e8\u7231"; // 雨爱
         tracks[2].customFilePath.clear();
+        tracks[2].loadErrorUtf8.clear();
         tracks[2].thresholdPercent = 30;
         tracks[2].volumeDb = -5.0f;
         tracks[2].enabled = true;
@@ -58,6 +63,7 @@ struct ModSettings {
         tracks[kDeathTrackIndex].resourceId = IDR_BGM_DEATH;
         tracks[kDeathTrackIndex].defaultDisplayName = L"\u5173\u7fbd\u4e4b\u6b4c"; // 关羽之歌
         tracks[kDeathTrackIndex].customFilePath.clear();
+        tracks[kDeathTrackIndex].loadErrorUtf8.clear();
         tracks[kDeathTrackIndex].thresholdPercent = 18; // 18 seconds after death
         tracks[kDeathTrackIndex].volumeDb = -5.0f;
         tracks[kDeathTrackIndex].enabled = true;
@@ -103,91 +109,243 @@ inline float DbToLinear(float db) {
     return std::pow(10.0f, db / 20.0f);
 }
 
-inline float ReadIniFloatSafe(const wchar_t* sec, const wchar_t* key, float defVal, const std::wstring& path) {
-    wchar_t buf[64]{};
-    GetPrivateProfileStringW(sec, key, L"", buf, 64, path.c_str());
-    if (buf[0] == L'\0') return defVal;
+inline std::wstring TrimWide(const std::wstring& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) --b;
+    return s.substr(a, b - a);
+}
+
+inline std::wstring StripSurroundingQuotes(const std::wstring& s) {
+    std::wstring t = TrimWide(s);
+    if (t.size() >= 2 && ((t.front() == L'"' && t.back() == L'"') || (t.front() == L'\'' && t.back() == L'\''))) {
+        return t.substr(1, t.size() - 2);
+    }
+    return t;
+}
+
+// Reads entire INI file supporting UTF-16 LE BOM, UTF-8 (with or without BOM), and legacy ANSI (GBK/ACP)
+inline bool ReadIniFileToWide(const std::wstring& iniPath, std::wstring& outText) {
+    outText.clear();
+    if (iniPath.empty()) return false;
+
+    HANDLE hFile = CreateFileW(iniPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 || fileSize.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+
+    std::vector<uint8_t> raw(static_cast<size_t>(fileSize.QuadPart));
+    DWORD bytesRead = 0;
+    BOOL ok = ReadFile(hFile, raw.data(), static_cast<DWORD>(raw.size()), &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!ok || bytesRead == 0) return false;
+    raw.resize(bytesRead);
+
+    // 1. UTF-16 LE BOM
+    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        const size_t wchars = (raw.size() - 2) / 2;
+        outText.resize(wchars);
+        if (wchars > 0) {
+            std::memcpy(outText.data(), raw.data() + 2, wchars * 2);
+        }
+        return true;
+    }
+
+    // 2. UTF-8 BOM
+    size_t startOff = 0;
+    bool hasUtf8Bom = false;
+    if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        startOff = 3;
+        hasUtf8Bom = true;
+    }
+
+    const char* src = reinterpret_cast<const char*>(raw.data() + startOff);
+    const int srcLen = static_cast<int>(raw.size() - startOff);
+    if (srcLen <= 0) return true;
+
+    // 3. Try strict UTF-8 first (handles UTF-8 BOM and Windows 11 Notepad UTF-8 without BOM)
+    int wlen = MultiByteToWideChar(CP_UTF8, hasUtf8Bom ? 0 : MB_ERR_INVALID_CHARS, src, srcLen, nullptr, 0);
+    if (wlen > 0) {
+        outText.resize(static_cast<size_t>(wlen));
+        MultiByteToWideChar(CP_UTF8, hasUtf8Bom ? 0 : MB_ERR_INVALID_CHARS, src, srcLen, outText.data(), wlen);
+        return true;
+    }
+
+    // 4. Fallback to system ANSI (legacy WritePrivateProfileStringW files)
+    wlen = MultiByteToWideChar(CP_ACP, 0, src, srcLen, nullptr, 0);
+    if (wlen > 0) {
+        outText.resize(static_cast<size_t>(wlen));
+        MultiByteToWideChar(CP_ACP, 0, src, srcLen, outText.data(), wlen);
+        return true;
+    }
+    return false;
+}
+
+inline bool ParseWideFloatSafe(const std::wstring& s, float& outVal) {
+    if (s.empty()) return false;
     wchar_t* endPtr = nullptr;
-    float v = std::wcstof(buf, &endPtr);
-    return (endPtr != buf) ? v : defVal;
+    float v = std::wcstof(s.c_str(), &endPtr);
+    if (endPtr == s.c_str()) return false;
+    outVal = v;
+    return true;
+}
+
+inline bool ParseWideIntSafe(const std::wstring& s, int& outVal) {
+    if (s.empty()) return false;
+    wchar_t* endPtr = nullptr;
+    long v = std::wcstol(s.c_str(), &endPtr, 10);
+    if (endPtr == s.c_str()) return false;
+    outVal = static_cast<int>(v);
+    return true;
 }
 
 inline void LoadSettingsFromIni(ModSettings& s, const std::wstring& iniPath) {
     s.ResetTracksToDefaults();
-    if (iniPath.empty() || GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    std::wstring text;
+    if (!ReadIniFileToWide(iniPath, text)) {
         return;
     }
 
-    s.fadeInSeconds = std::clamp(ReadIniFloatSafe(L"General", L"FadeInSeconds", 1.5f, iniPath), 0.05f, 10.0f);
-    s.fadeOutSeconds = std::clamp(ReadIniFloatSafe(L"General", L"FadeOutSeconds", 1.5f, iniPath), 0.05f, 10.0f);
-    s.minRemainingPercent = std::clamp(ReadIniFloatSafe(L"General", L"MinRemainingPercent", 0.0f, iniPath), 0.0f, 0.5f);
-    s.muteGameBgm = GetPrivateProfileIntW(L"General", L"MuteGameBGM", 1, iniPath.c_str()) != 0;
-    s.syncGamePause = GetPrivateProfileIntW(L"General", L"SyncGamePause", 1, iniPath.c_str()) != 0;
-    s.enableLog = GetPrivateProfileIntW(L"General", L"EnableLog", 0, iniPath.c_str()) != 0;
+    std::wstring curSec;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find(L'\n', pos);
+        std::wstring line = (eol == std::wstring::npos) ? text.substr(pos) : text.substr(pos, eol - pos);
+        pos = (eol == std::wstring::npos) ? text.size() : (eol + 1);
 
-    for (int i = 0; i < kThresholdTrackCount; ++i) {
-        wchar_t sec[32]{};
-        std::swprintf(sec, 32, L"Track%d", i + 1);
+        line = TrimWide(line);
+        if (line.empty() || line[0] == L';' || line[0] == L'#') continue;
 
-        wchar_t fileBuf[MAX_PATH]{};
-        GetPrivateProfileStringW(sec, L"File", L"", fileBuf, MAX_PATH, iniPath.c_str());
-        s.tracks[i].customFilePath = fileBuf;
+        if (line.front() == L'[' && line.back() == L']' && line.size() >= 2) {
+            curSec = TrimWide(line.substr(1, line.size() - 2));
+            continue;
+        }
 
-        int defThresh = s.tracks[i].thresholdPercent;
-        s.tracks[i].thresholdPercent = std::clamp<int>(
-            GetPrivateProfileIntW(sec, L"ThresholdPercent", defThresh, iniPath.c_str()), 5, 100);
-        s.tracks[i].volumeDb = std::clamp(ReadIniFloatSafe(sec, L"VolumeDb", -5.0f, iniPath), -24.0f, 6.0f);
-        s.tracks[i].enabled = GetPrivateProfileIntW(sec, L"Enabled", 1, iniPath.c_str()) != 0;
-    }
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
 
-    // Death track (slot 3) stored in [DeathTrack] for clean backwards compatibility
-    {
-        auto& dt = s.tracks[kDeathTrackIndex];
-        wchar_t fileBuf[MAX_PATH]{};
-        GetPrivateProfileStringW(L"DeathTrack", L"File", L"", fileBuf, MAX_PATH, iniPath.c_str());
-        dt.customFilePath = fileBuf;
-        dt.thresholdPercent = std::clamp<int>(
-            GetPrivateProfileIntW(L"DeathTrack", L"DurationSeconds", 18, iniPath.c_str()), 5, 60);
-        dt.volumeDb = std::clamp(ReadIniFloatSafe(L"DeathTrack", L"VolumeDb", -5.0f, iniPath), -24.0f, 6.0f);
-        dt.enabled = GetPrivateProfileIntW(L"DeathTrack", L"Enabled", 1, iniPath.c_str()) != 0;
+        std::wstring key = TrimWide(line.substr(0, eq));
+        std::wstring val = TrimWide(line.substr(eq + 1));
+
+        if (_wcsicmp(curSec.c_str(), L"General") == 0) {
+            float fv = 0.0f;
+            int iv = 0;
+            if (_wcsicmp(key.c_str(), L"FadeInSeconds") == 0 && ParseWideFloatSafe(val, fv)) {
+                s.fadeInSeconds = std::clamp(fv, 0.05f, 10.0f);
+            } else if (_wcsicmp(key.c_str(), L"FadeOutSeconds") == 0 && ParseWideFloatSafe(val, fv)) {
+                s.fadeOutSeconds = std::clamp(fv, 0.05f, 10.0f);
+            } else if (_wcsicmp(key.c_str(), L"MinRemainingPercent") == 0 && ParseWideFloatSafe(val, fv)) {
+                s.minRemainingPercent = std::clamp(fv, 0.0f, 0.5f);
+            } else if (_wcsicmp(key.c_str(), L"MuteGameBGM") == 0 && ParseWideIntSafe(val, iv)) {
+                s.muteGameBgm = (iv != 0);
+            } else if (_wcsicmp(key.c_str(), L"SyncGamePause") == 0 && ParseWideIntSafe(val, iv)) {
+                s.syncGamePause = (iv != 0);
+            } else if (_wcsicmp(key.c_str(), L"EnableLog") == 0 && ParseWideIntSafe(val, iv)) {
+                s.enableLog = (iv != 0);
+            }
+        } else if (_wcsicmp(curSec.c_str(), L"DeathTrack") == 0) {
+            auto& dt = s.tracks[kDeathTrackIndex];
+            float fv = 0.0f;
+            int iv = 0;
+            if (_wcsicmp(key.c_str(), L"File") == 0) {
+                dt.customFilePath = StripSurroundingQuotes(val);
+            } else if (_wcsicmp(key.c_str(), L"DurationSeconds") == 0 && ParseWideIntSafe(val, iv)) {
+                dt.thresholdPercent = std::clamp(iv, 5, 60);
+            } else if (_wcsicmp(key.c_str(), L"VolumeDb") == 0 && ParseWideFloatSafe(val, fv)) {
+                dt.volumeDb = std::clamp(fv, -24.0f, 6.0f);
+            } else if (_wcsicmp(key.c_str(), L"Enabled") == 0 && ParseWideIntSafe(val, iv)) {
+                dt.enabled = (iv != 0);
+            }
+        } else {
+            for (int i = 0; i < kThresholdTrackCount; ++i) {
+                wchar_t secName[32]{};
+                std::swprintf(secName, 32, L"Track%d", i + 1);
+                if (_wcsicmp(curSec.c_str(), secName) == 0) {
+                    auto& tr = s.tracks[i];
+                    float fv = 0.0f;
+                    int iv = 0;
+                    if (_wcsicmp(key.c_str(), L"File") == 0) {
+                        tr.customFilePath = StripSurroundingQuotes(val);
+                    } else if (_wcsicmp(key.c_str(), L"ThresholdPercent") == 0 && ParseWideIntSafe(val, iv)) {
+                        tr.thresholdPercent = std::clamp(iv, 5, 100);
+                    } else if (_wcsicmp(key.c_str(), L"VolumeDb") == 0 && ParseWideFloatSafe(val, fv)) {
+                        tr.volumeDb = std::clamp(fv, -24.0f, 6.0f);
+                    } else if (_wcsicmp(key.c_str(), L"Enabled") == 0 && ParseWideIntSafe(val, iv)) {
+                        tr.enabled = (iv != 0);
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 
+// Writes full-Unicode UTF-8 (with BOM) INI so Chinese / Japanese / Emoji / long paths NEVER corrupt!
 inline void SaveSettingsToIni(const ModSettings& s, const std::wstring& iniPath) {
     if (iniPath.empty()) return;
 
-    auto writeFloat = [&](const wchar_t* sec, const wchar_t* key, float val) {
-        wchar_t buf[64]{};
-        std::swprintf(buf, 64, L"%.2f", val);
-        WritePrivateProfileStringW(sec, key, buf, iniPath.c_str());
+    std::string out;
+    out.reserve(2048);
+    // UTF-8 BOM
+    out.append("\xEF\xBB\xBF", 3);
+
+    char numBuf[64]{};
+    auto appendLine = [&](const char* line) {
+        out.append(line);
+        out.append("\r\n");
     };
-    auto writeInt = [&](const wchar_t* sec, const wchar_t* key, int val) {
-        wchar_t buf[32]{};
-        std::swprintf(buf, 32, L"%d", val);
-        WritePrivateProfileStringW(sec, key, buf, iniPath.c_str());
+    auto appendFloat = [&](const char* key, float val) {
+        std::snprintf(numBuf, sizeof(numBuf), "%s=%.2f\r\n", key, val);
+        out.append(numBuf);
+    };
+    auto appendInt = [&](const char* key, int val) {
+        std::snprintf(numBuf, sizeof(numBuf), "%s=%d\r\n", key, val);
+        out.append(numBuf);
+    };
+    auto appendPath = [&](const char* key, const std::wstring& path) {
+        out.append(key);
+        out.append("=");
+        out.append(WideToUtf8(path));
+        out.append("\r\n");
     };
 
-    writeFloat(L"General", L"FadeInSeconds", s.fadeInSeconds);
-    writeFloat(L"General", L"FadeOutSeconds", s.fadeOutSeconds);
-    writeFloat(L"General", L"MinRemainingPercent", s.minRemainingPercent);
-    writeInt(L"General", L"MuteGameBGM", s.muteGameBgm ? 1 : 0);
-    writeInt(L"General", L"SyncGamePause", s.syncGamePause ? 1 : 0);
-    writeInt(L"General", L"EnableLog", s.enableLog ? 1 : 0);
+    appendLine("[General]");
+    appendFloat("FadeInSeconds", s.fadeInSeconds);
+    appendFloat("FadeOutSeconds", s.fadeOutSeconds);
+    appendFloat("MinRemainingPercent", s.minRemainingPercent);
+    appendInt("MuteGameBGM", s.muteGameBgm ? 1 : 0);
+    appendInt("SyncGamePause", s.syncGamePause ? 1 : 0);
+    appendInt("EnableLog", s.enableLog ? 1 : 0);
+    out.append("\r\n");
 
     for (int i = 0; i < kThresholdTrackCount; ++i) {
-        wchar_t sec[32]{};
-        std::swprintf(sec, 32, L"Track%d", i + 1);
-        WritePrivateProfileStringW(sec, L"File", s.tracks[i].customFilePath.c_str(), iniPath.c_str());
-        writeInt(sec, L"ThresholdPercent", s.tracks[i].thresholdPercent);
-        writeFloat(sec, L"VolumeDb", s.tracks[i].volumeDb);
-        writeInt(sec, L"Enabled", s.tracks[i].enabled ? 1 : 0);
+        std::snprintf(numBuf, sizeof(numBuf), "[Track%d]\r\n", i + 1);
+        out.append(numBuf);
+        appendPath("File", s.tracks[i].customFilePath);
+        appendInt("ThresholdPercent", s.tracks[i].thresholdPercent);
+        appendFloat("VolumeDb", s.tracks[i].volumeDb);
+        appendInt("Enabled", s.tracks[i].enabled ? 1 : 0);
+        out.append("\r\n");
     }
 
-    {
-        const auto& dt = s.tracks[kDeathTrackIndex];
-        WritePrivateProfileStringW(L"DeathTrack", L"File", dt.customFilePath.c_str(), iniPath.c_str());
-        writeInt(L"DeathTrack", L"DurationSeconds", dt.thresholdPercent);
-        writeFloat(L"DeathTrack", L"VolumeDb", dt.volumeDb);
-        writeInt(L"DeathTrack", L"Enabled", dt.enabled ? 1 : 0);
+    appendLine("[DeathTrack]");
+    const auto& dt = s.tracks[kDeathTrackIndex];
+    appendPath("File", dt.customFilePath);
+    appendInt("DurationSeconds", dt.thresholdPercent);
+    appendFloat("VolumeDb", dt.volumeDb);
+    appendInt("Enabled", dt.enabled ? 1 : 0);
+
+    HANDLE hFile = CreateFileW(iniPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+        CloseHandle(hFile);
     }
 }

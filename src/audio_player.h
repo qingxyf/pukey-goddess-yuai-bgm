@@ -18,7 +18,13 @@ public:
     void DetachForProcessExit();
 
     // Hot-reload a single track slot (customFilePath empty => use embedded resource)
-    bool ReloadSlot(int slotIdx, const std::wstring& customFilePath, int resourceId);
+    // outUsedCustom: true iff customFilePath was non-empty AND successfully decoded
+    // outErrorUtf8: non-empty Chinese diagnostic when customFilePath failed to load
+    bool ReloadSlot(int slotIdx, const std::wstring& customFilePath, int resourceId,
+                    bool* outUsedCustom = nullptr, std::string* outErrorUtf8 = nullptr);
+
+    // Query last load status for a slot (thread-safe)
+    bool GetSlotCustomStatus(int slotIdx, bool& outUsingCustom, std::string& outErrorUtf8);
 
     // Update live per-slot volume (dB) and global game volume multiplier (Master * BGM)
     void SetSlotVolumeDb(int slotIdx, float volumeDb);

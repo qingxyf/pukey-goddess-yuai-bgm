@@ -1447,7 +1447,7 @@ static DWORD WINAPI ModInitThread(LPVOID) {
         LoadSettingsFromIni(g_Settings, g_IniPath);
     }
 
-    LogMsg("=== yuai.asi v2.3.0 Starting (Dynamic AOB Resolver) ===");
+    LogMsg("=== yuai.asi v2.3.1 Starting (Dynamic AOB Resolver) ===");
 
     g_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     if (!g_Base) return 0;
@@ -1469,6 +1469,19 @@ static DWORD WINAPI ModInitThread(LPVOID) {
             snap = g_Settings;
         }
         g_Player.Initialize(g_SelfModule, snap);
+        {
+            std::lock_guard<std::mutex> lock(g_SettingsMutex);
+            for (int i = 0; i < kTrackCount; ++i) {
+                bool usingCustom = false;
+                std::string errUtf8;
+                if (g_Player.GetSlotCustomStatus(i, usingCustom, errUtf8)) {
+                    g_Settings.tracks[i].loadErrorUtf8 = errUtf8;
+                    if (!g_Settings.tracks[i].customFilePath.empty() && !usingCustom) {
+                        LogMsg("WARNING: Track%d custom file failed to load (%s), fell back to embedded track", i + 1, errUtf8.c_str());
+                    }
+                }
+            }
+        }
     }
 
     if (MH_Initialize() != MH_OK) {
@@ -1516,14 +1529,42 @@ static DWORD WINAPI ModInitThread(LPVOID) {
     };
     cb.onTrackFileChanged = [](int slotIdx, const std::wstring& newPath) {
         if (slotIdx < 0 || slotIdx >= kTrackCount) return;
-        ModSettings snap;
+        int resId = IDR_BGM_FULL;
         {
             std::lock_guard<std::mutex> lock(g_SettingsMutex);
-            g_Settings.tracks[slotIdx].customFilePath = newPath;
+            resId = g_Settings.tracks[slotIdx].resourceId;
+        }
+
+        bool usedCustom = false;
+        std::string errUtf8;
+        g_Player.ReloadSlot(slotIdx, newPath, resId, &usedCustom, &errUtf8);
+
+        ModSettings snap;
+        bool shouldSave = false;
+        {
+            std::lock_guard<std::mutex> lock(g_SettingsMutex);
+            if (newPath.empty()) {
+                g_Settings.tracks[slotIdx].customFilePath.clear();
+                g_Settings.tracks[slotIdx].loadErrorUtf8.clear();
+                shouldSave = true;
+            } else if (usedCustom) {
+                g_Settings.tracks[slotIdx].customFilePath = newPath;
+                g_Settings.tracks[slotIdx].loadErrorUtf8.clear();
+                shouldSave = true;
+            } else {
+                // Custom file failed to decode: do NOT falsely show it as loaded!
+                g_Settings.tracks[slotIdx].customFilePath.clear();
+                g_Settings.tracks[slotIdx].loadErrorUtf8 = errUtf8.empty()
+                    ? "\u52a0\u8f7d\u5931\u8d25\uff0c\u5df2\u4f7f\u7528\u5185\u7f6e\u9ed8\u8ba4\u6b4c\u66f2"
+                    : errUtf8;
+                shouldSave = true;
+                LogMsg("ERROR: Track%d custom file rejected: %s", slotIdx + 1, g_Settings.tracks[slotIdx].loadErrorUtf8.c_str());
+            }
             snap = g_Settings;
         }
-        g_Player.ReloadSlot(slotIdx, newPath, snap.tracks[slotIdx].resourceId);
-        SaveSettingsToIni(snap, g_IniPath);
+        if (shouldSave) {
+            SaveSettingsToIni(snap, g_IniPath);
+        }
         ReevaluateFromUiThread();
     };
     cb.onTrackThresholdChanged = [](int slotIdx, int newThresh) {
